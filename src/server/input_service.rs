@@ -542,7 +542,7 @@ impl CursorShapes {
         self.shapes
             .entry(cd.id)
             .or_insert_with(|| {
-                *bytes += cd.colors.len();
+                *bytes += cd.colors.len() + cd.xor_cursor.len();
                 msg.clone()
             })
             .clone()
@@ -557,7 +557,7 @@ fn cursor_shape_message(
     mut data: CursorData,
     compress: impl FnOnce(&[u8]) -> Vec<u8>,
 ) -> Arc<Message> {
-    data.id = crate::cursor_content_id(data.width, data.height, data.hotx, data.hoty, &data.colors);
+    data.id = crate::cursor_content_id(&data);
     if let Some(msg) = cursor_data_message(data.id) {
         return msg;
     }

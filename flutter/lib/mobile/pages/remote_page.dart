@@ -1288,12 +1288,12 @@ class CursorPaint extends StatelessWidget {
     }
     final s2 = s < mins ? mins : s;
     final adjust = c.getAdjustY();
+    final x = (m.x - hotx) * factor + c.x / s2;
+    final y = (m.y - hoty) * factor + (c.y + adjust) / s2;
+    final xor = identical(image, m.image) ? m.xorCursor : null;
     return CustomPaint(
-      painter: ImagePainter(
-          image: image,
-          x: (m.x - hotx) * factor + c.x / s2,
-          y: (m.y - hoty) * factor + (c.y + adjust) / s2,
-          scale: s2),
+      painter: xor?.painter(x, y, s2) ??
+          ImagePainter(image: image, x: x, y: y, scale: s2),
     );
   }
 }

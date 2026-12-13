@@ -1108,6 +1108,13 @@ class ImagePaint extends StatefulWidget {
 class _ImagePaintState extends State<ImagePaint> {
   bool _lastRemoteCursorMoved = false;
   final _cursorDisplayScale = 1.0.obs;
+  final _pointer = ValueNotifier<Offset?>(null);
+
+  @override
+  void dispose() {
+    _pointer.dispose();
+    super.dispose();
+  }
 
   String get id => widget.id;
   RxBool get zoomCursor => widget.zoomCursor;
@@ -1136,6 +1143,20 @@ class _ImagePaintState extends State<ImagePaint> {
             }
           }
 
+          CustomPainter? xorPainter;
+          MouseCursor localCursor() {
+            final cursor = Provider.of<CursorModel>(context);
+            final scale = getCursorScale();
+            final xor = isMacOS ? cursor.xorCursor : null;
+            if (xor == null) {
+              return buildCursorOfCache(
+                  cursor, scale, cursor.cache ?? preDefaultCursor.cache);
+            }
+            xorPainter = xor.painter(-cursor.hotx, -cursor.hoty, scale,
+                pointer: _pointer);
+            return SystemMouseCursors.none;
+          }
+
           return MouseRegion(
               cursor: cursorOverImage.isTrue
                   ? c.cursorEmbedded
@@ -1153,14 +1174,20 @@ class _ImagePaintState extends State<ImagePaint> {
                                       _lastRemoteCursorMoved = false;
                                       _firstEnterImage.value = true;
                                     }
-                                    return _buildCustomCursor(
-                                        context, getCursorScale());
+                                    return localCursor();
                                   }
                                 }())
                               : _buildDisabledCursor(context, getCursorScale())
                   : MouseCursor.defer,
-              onHover: (evt) {},
-              child: child);
+              onEnter: isMacOS ? (evt) => _pointer.value = evt.localPosition : null,
+              onExit: isMacOS ? (_) => _pointer.value = null : null,
+              onHover: isMacOS ? (evt) => _pointer.value = evt.localPosition : null,
+              child: isMacOS
+                  ? Listener(
+                      onPointerMove: (evt) => _pointer.value = evt.localPosition,
+                      child: CustomPaint(foregroundPainter: xorPainter, child: child),
+                    )
+                  : child);
         });
     if (c.imageOverflow.isTrue && c.scrollStyle != ScrollStyle.scrollauto) {
       final paintWidth = c.getDisplayWidth() * s;
@@ -1347,12 +1374,6 @@ class _ImagePaintState extends State<ImagePaint> {
     );
   }
 
-  MouseCursor _buildCustomCursor(BuildContext context, double scale) {
-    final cursor = Provider.of<CursorModel>(context);
-    final cache = cursor.cache ?? preDefaultCursor.cache;
-    return buildCursorOfCache(cursor, scale, cache);
-  }
-
   MouseCursor _buildDisabledCursor(BuildContext context, double scale) {
     final cursor = Provider.of<CursorModel>(context);
     final cache = preForbiddenCursor.cache;
@@ -1505,12 +1526,13 @@ class CursorPaint extends StatelessWidget {
     }
 
     return CustomPaint(
-      painter: ImagePainter(
-        image: m.image ?? preDefaultCursor.image,
-        x: x,
-        y: y,
-        scale: scale,
-      ),
+      painter: m.xorCursor?.painter(x, y, scale) ??
+          ImagePainter(
+            image: m.image ?? preDefaultCursor.image,
+            x: x,
+            y: y,
+            scale: scale,
+          ),
     );
   }
 }

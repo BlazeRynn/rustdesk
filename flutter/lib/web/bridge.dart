@@ -60,6 +60,7 @@ class EventToUI_Texture implements EventToUI {
 }
 
 class EventToUI_Cursor implements EventToUI {
+  Uint8List? get xorPixels => null;
   const EventToUI_Cursor({
     required this.id,
     required this.hotx,
@@ -77,6 +78,7 @@ class EventToUI_Cursor implements EventToUI {
 }
 
 class CursorShape {
+  Uint8List? get xorPixels => null;
   final int hotx;
   final int hoty;
   final int width;

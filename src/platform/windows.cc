@@ -403,14 +403,9 @@ extern "C"
                 }
                 else if (byte < xorMaskSize && xorMask[byte] & (1 << bit))
                 {
-                    // Replace any XORed pixels with black, because RFB doesn't support
-                    // XORing of cursors.  XORing is used for the I-beam cursor, which is most
-                    // often used over a white background, but also sometimes over a black
-                    // background.  We set the XOR'd pixels to black, then draw a white outline
-                    // around the whole cursor.
-
-                    rwbuffer[0] = rwbuffer[1] = rwbuffer[2] = 0;
-                    rwbuffer[3] = 0xff;
+                    // Preserve inversion until Rust makes the portable fallback.
+                    rwbuffer[0] = rwbuffer[1] = rwbuffer[2] = 0xff;
+                    rwbuffer[3] = 0;
 
                     doOutline = 1;
                 }

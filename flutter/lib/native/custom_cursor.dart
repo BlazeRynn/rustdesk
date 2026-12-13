@@ -5,8 +5,9 @@ import 'package:flutter_custom_cursor/flutter_custom_cursor.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
-import 'package:flutter_hbb/common.dart' show isLinux;
+import 'package:flutter_hbb/common.dart' show isLinux, isWindows;
 import 'package:flutter_hbb/models/model.dart';
+import 'package:flutter_hbb/native/windows_mask_cursor.dart';
 import 'package:image/image.dart' as img;
 
 deleteCustomCursor(String key) =>
@@ -17,6 +18,15 @@ MouseCursor buildCursorOfCache(
     CursorModel cursor, double scale, CursorData? cache) {
   if (cache == null) {
     return _shownCursor(cursor);
+  } else if (isWindows && cache.hasXor) {
+    final pixels = cache.windowsMask;
+    if (pixels == null) {
+      cursor.restorePixels(cache.id);
+      return _shownCursor(cursor);
+    }
+    // Remove the portable outline and its hotspot offset.
+    return WindowsMaskCursor(pixels, cache.width - 2, cache.height - 2,
+        cache.hotxOrigin.toInt() - 1, cache.hotyOrigin.toInt() - 1, scale);
   } else {
     final key = cursor.nativeKey(cache, scale);
     if (!cursor.cachedKeys.contains(key)) {

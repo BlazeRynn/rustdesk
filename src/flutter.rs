@@ -674,6 +674,7 @@ impl InvokeUiSession for FlutterHandler {
     // On the event stream, so that it keeps its order with the cursor_id events around it.
     fn set_cursor_data(&self, cd: CursorData) {
         let colors = cd.colors.to_vec();
+        let xor_pixels = crate::client::io_loop::cursor_xor_pixels(&cd);
         for session in self.session_handlers.read().unwrap().values() {
             if let Some(stream) = &session.event_stream {
                 stream.add(EventToUI::Cursor {
@@ -683,6 +684,7 @@ impl InvokeUiSession for FlutterHandler {
                     width: cd.width,
                     height: cd.height,
                     colors: colors.clone(),
+                    xor_pixels: xor_pixels.clone(),
                 });
             }
         }

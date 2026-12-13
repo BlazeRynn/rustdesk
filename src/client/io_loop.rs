@@ -3032,6 +3032,7 @@ fn cursor_shape(id: u64, cd: &CursorData, compressed: &[u8]) -> CursorData {
         width: cd.width,
         height: cd.height,
         colors: compressed.to_vec().into(),
+        xor_cursor: cd.xor_cursor.to_vec().into(),
         ..Default::default()
     }
 }
@@ -3066,6 +3067,13 @@ fn decode_cursor_data(data: CursorData) -> hbb_common::ResultType<CursorData> {
         .and_then(|pixels| pixels.checked_mul(RGBA_CHANNELS))
         .ok_or_else(|| anyhow!("cursor RGBA size overflow"))?;
     let max_compressed_size = zstd::zstd_safe::compress_bound(expected);
+    if !cfg!(all(
+        feature = "flutter",
+        any(windows, target_os = "macos", target_os = "android")
+    )) || cd.xor_cursor.len() > max_compressed_size
+    {
+        cd.xor_cursor = Default::default();
+    }
     if cd.colors.len() > max_compressed_size {
         bail!(
             "compressed cursor data too large: {} bytes (limit {max_compressed_size})",
@@ -3083,6 +3091,24 @@ fn decode_cursor_data(data: CursorData) -> hbb_common::ResultType<CursorData> {
     Ok(cd)
 }
 
+// Keep the compressed operand alongside the portable shape. Only the Flutter
+// compositor needs it, and a malformed extension must not hide the fallback.
+#[cfg(any(feature = "flutter", test))]
+pub(crate) fn cursor_xor_pixels(cd: &CursorData) -> Option<Vec<u8>> {
+    if cd.xor_cursor.is_empty()
+        || !(3..=512).contains(&cd.width)
+        || !(3..=512).contains(&cd.height)
+        || !(1..cd.width - 1).contains(&cd.hotx)
+        || !(1..cd.height - 1).contains(&cd.hoty)
+    {
+        return None;
+    }
+    let size = ((cd.width - 2) * (cd.height - 2) * 4) as usize;
+    let pixels = zstd::bulk::decompress(&cd.xor_cursor, size).ok()?;
+    (pixels.len() == size && pixels.chunks_exact(4).all(|p| matches!(p[3], 0 | 255)))
+        .then_some(pixels)
+}
+
 /// Gives the UI one id per shape for a peer that names shapes by handle, so the UI decodes and
 /// keeps a shape once however many handles it arrives under. Nothing is dropped for the
 /// connection: the peer sends a shape once and may select any handle it named again.
@@ -3097,7 +3123,7 @@ impl CursorDedupe {
     /// Hashes the compressed colors: one peer compresses the same pixels to the same bytes, and
     /// a shape seen before is then never decompressed again.
     fn name(cd: &CursorData) -> u64 {
-        crate::cursor_content_id(cd.width, cd.height, cd.hotx, cd.hoty, &cd.colors)
+        crate::cursor_content_id(cd)
     }
 
     fn id(&self, peer_id: u64) -> u64 {
@@ -3331,6 +3357,21 @@ mod kept_cursor_tests {
             colors: hbb_common::compress::compress(&rgba).into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn cursor_inversion_survives_transport_without_changing_the_fallback() {
+        let mut shape = compressed(4, 4);
+        shape.hotx = 1;
+        shape.hoty = 1;
+        let fallback_id = CursorDedupe::name(&shape);
+        let xor = [255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 250, 52, 18, 255];
+        shape.xor_cursor = hbb_common::compress::compress(&xor).into();
+        assert_ne!(CursorDedupe::name(&shape), fallback_id);
+        assert_eq!(cursor_xor_pixels(&shape).unwrap(), xor);
+        shape.xor_cursor = hbb_common::compress::compress(&[0; 17]).into();
+        assert!(cursor_xor_pixels(&shape).is_none());
+        assert_eq!(kept_cursor_rgba(shape).unwrap().colors.len(), 64);
     }
 
     #[test]

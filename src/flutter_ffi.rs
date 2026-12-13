@@ -110,6 +110,7 @@ pub enum EventToUI {
         width: i32,
         height: i32,
         colors: Vec<u8>,
+        xor_pixels: Option<Vec<u8>>,
     },
 }
 
@@ -224,6 +225,7 @@ pub struct CursorShape {
     pub width: i32,
     pub height: i32,
     pub colors: Vec<u8>,
+    pub xor_pixels: Option<Vec<u8>>,
 }
 
 pub fn session_get_cursor_shape(session_id: SessionID, id: String) -> Option<CursorShape> {
@@ -237,6 +239,7 @@ pub fn session_get_cursor_shape(session_id: SessionID, id: String) -> Option<Cur
             width: cd.width,
             height: cd.height,
             colors: cd.colors.to_vec(),
+            xor_pixels: crate::client::io_loop::cursor_xor_pixels(&cd),
         }),
         Err(err) => {
             log::warn!("Kept cursor {id} failed to decode: {err}");

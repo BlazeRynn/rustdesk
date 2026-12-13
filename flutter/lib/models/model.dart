@@ -29,7 +29,6 @@ import 'package:flutter_hbb/models/terminal_model.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:flutter_hbb/utils/http_service.dart' as http;
-import 'package:tuple/tuple.dart';
 import 'package:image/image.dart' as img2;
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:get/get.dart';
@@ -40,6 +39,7 @@ import 'package:vector_math/vector_math.dart' show Vector2;
 
 import '../common.dart';
 import '../utils/image.dart' as img;
+import '../utils/xor_cursor.dart';
 import '../common/widgets/dialog.dart';
 import 'input_model.dart';
 import 'platform_model.dart';
@@ -1672,13 +1672,14 @@ class FfiModel with ChangeNotifier {
   }
 
   /// A shape arriving is the shape in use, as a cursor_id is.
-  handleCursorData(String id, int hotx, int hoty, int width, int height,
-      Uint8List colors) async {
+  handleCursorData(
+      String id, int hotx, int hoty, int width, int height, Uint8List colors,
+      [Uint8List? xorPixels]) async {
     // The replay selects this last, whatever the order the shapes are replayed in.
     cachedPeerData.lastCursorId = {'id': id};
     parent.target?.cursorModel.id = id;
     await parent.target?.cursorModel
-        .updateCursorData(id, hotx, hoty, width, height, colors);
+        .updateCursorData(id, hotx, hoty, width, height, colors, xorPixels);
   }
 
   /// Handle the peer info synchronization event based on [evt].
@@ -2883,6 +2884,8 @@ class CursorData {
   Uint8List? data;
   final double hotxOrigin;
   final double hotyOrigin;
+  final bool hasXor;
+  Uint8List? windowsMask;
   double hotx;
   double hoty;
   final int width;
@@ -2902,6 +2905,7 @@ class CursorData {
   void releasePixels() {
     _image = null;
     data = null;
+    windowsMask = null;
   }
 
   CursorData({
@@ -2912,6 +2916,8 @@ class CursorData {
     required this.data,
     required this.hotxOrigin,
     required this.hotyOrigin,
+    this.hasXor = false,
+    this.windowsMask,
     required this.width,
     required this.height,
   })  : _image = image,
@@ -3109,9 +3115,23 @@ class PredefinedCursor {
   }
 }
 
+class _CursorImage {
+  final ui.Image image;
+  final double hotx;
+  final double hoty;
+  final XorCursor? xor;
+
+  _CursorImage(this.image, this.hotx, this.hoty, this.xor);
+
+  void dispose() {
+    image.dispose();
+    xor?.dispose();
+  }
+}
+
 class CursorModel with ChangeNotifier {
   ui.Image? _image;
-  final _images = <String, Tuple3<ui.Image, double, double>>{};
+  final _images = <String, _CursorImage>{};
   CursorData? _cache;
   final _cacheMap = <String, CursorData>{};
   final _cacheKeys = <String>{};
@@ -3208,6 +3228,14 @@ class CursorModel with ChangeNotifier {
   }
 
   CursorData? get cache => _cache;
+
+  XorCursor? get xorCursor {
+    final shape = _images[_id];
+    if (shape == null && _cache?.id == _id && _cache?.hasXor == true) {
+      restorePixels(_id);
+    }
+    return shape?.xor;
+  }
 
   double get x => _x - _displayOriginX;
   double get y => _y - _displayOriginY;
@@ -3537,14 +3565,15 @@ class CursorModel with ChangeNotifier {
   }
 
   disposeImages() {
-    _images.forEach((_, v) => v.item1.dispose());
+    _images.forEach((_, v) => v.dispose());
     _images.clear();
   }
 
   /// Its image is kept with the ones used last, see [_imageLimit]; a shape that does not decode
   /// is marked as one the core cannot give.
   Future<void> updateCursorData(String id, int hotxInt, int hotyInt, int width,
-      int height, Uint8List rgba) async {
+      int height, Uint8List rgba,
+      [Uint8List? xorPixels]) async {
     final generation = _generation;
     if (_unavailable == id) _unavailable = null;
     final hotx = hotxInt.toDouble();
@@ -3556,18 +3585,22 @@ class CursorModel with ChangeNotifier {
       _markUnavailable(generation, id);
       return;
     }
+    final xor = xorPixels == null
+        ? null
+        : await XorCursor.decode(xorPixels, width - 2, height - 2);
+    final shape = _CursorImage(image, hotx, hoty, xor);
     if (!await _updateCache(
-        generation, rgba, image, id, hotx, hoty, width, height)) {
+        generation, rgba, image, id, hotx, hoty, width, height, xorPixels)) {
       // Not kept, or the session was cleared while it decoded.
-      image.dispose();
+      shape.dispose();
       _markUnavailable(generation, id);
       return;
     }
     final old = _images.remove(id);
-    _images[id] = Tuple3(image, hotx, hoty);
+    _images[id] = shape;
     if (old != null) {
-      if (identical(old.item1, _image)) _image = image;
-      old.item1.dispose();
+      if (identical(old.image, _image)) _image = image;
+      old.dispose();
     }
 
     // Update last cursor data.
@@ -3586,6 +3619,7 @@ class CursorModel with ChangeNotifier {
     double hoty,
     int w,
     int h,
+    Uint8List? xorPixels,
   ) async {
     Uint8List? data;
     img2.Image imgOrigin = img2.Image.fromBytes(
@@ -3625,6 +3659,8 @@ class CursorModel with ChangeNotifier {
       hotyOrigin: hoty,
       width: w,
       height: h,
+      hasXor: xorPixels != null,
+      windowsMask: isWindows ? xorPixels : null,
     );
     if (generation != _generation) {
       return false;
@@ -3730,11 +3766,11 @@ class CursorModel with ChangeNotifier {
   void _evictImages() {
     var excess = _images.length - _imageLimit;
     _images.removeWhere((id, shape) {
-      if (excess <= 0 || id == _id || identical(shape.item1, _image)) {
+      if (excess <= 0 || id == _id || identical(shape.image, _image)) {
         return false;
       }
       excess--;
-      shape.item1.dispose();
+      shape.dispose();
       return true;
     });
   }
@@ -3772,7 +3808,7 @@ class CursorModel with ChangeNotifier {
         } else {
           // Decoded even if the peer moved on: an animation comes back to it.
           await updateCursorData(id, shape.hotx, shape.hoty, shape.width,
-              shape.height, shape.colors);
+              shape.height, shape.colors, shape.xorPixels);
         }
       } catch (e) {
         _markUnavailable(generation, id);
@@ -3801,9 +3837,9 @@ class CursorModel with ChangeNotifier {
     final tmp = _images.remove(_id);
     if (tmp != null) {
       _images[_id] = tmp;
-      _image = tmp.item1;
-      _hotx = tmp.item2;
-      _hoty = tmp.item3;
+      _image = tmp.image;
+      _hotx = tmp.hotx;
+      _hoty = tmp.hoty;
     } else if (_unavailable == _id) {
       _image = null;
     }
@@ -4313,8 +4349,14 @@ class FFI {
             platformFFI.nextRgba(sessionId, display);
           }
         } else if (message is EventToUI_Cursor) {
-          await ffiModel.handleCursorData(message.id, message.hotx,
-              message.hoty, message.width, message.height, message.colors);
+          await ffiModel.handleCursorData(
+              message.id,
+              message.hotx,
+              message.hoty,
+              message.width,
+              message.height,
+              message.colors,
+              message.xorPixels);
         } else if (message is EventToUI_Texture) {
           final display = message.field0;
           final gpuTexture = message.field1;

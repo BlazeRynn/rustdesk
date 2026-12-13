@@ -167,12 +167,16 @@ pub fn is_peer_naming_cursors_by_content(ver: i64) -> bool {
 
 /// One id per cursor look, however many handles a platform gives it. Held to 53 bits: the web
 /// client decodes a u64 into a JS number and drops the whole message when it does not fit.
-pub fn cursor_content_id(width: i32, height: i32, hotx: i32, hoty: i32, colors: &[u8]) -> u64 {
+pub fn cursor_content_id(shape: &CursorData) -> u64 {
     let mut hasher = xxhash_rust::xxh3::Xxh3::new();
-    for v in [width, height, hotx, hoty] {
+    for v in [shape.width, shape.height, shape.hotx, shape.hoty] {
         hasher.update(&v.to_le_bytes());
     }
-    hasher.update(colors);
+    hasher.update(&shape.colors);
+    // Distinct XOR operands can have identical portable outlines.
+    if !shape.xor_cursor.is_empty() {
+        hasher.update(&shape.xor_cursor);
+    }
     hasher.digest() & ((1 << 53) - 1)
 }
 
@@ -3168,7 +3172,14 @@ mod tests {
         const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
         for colors in [&b"arrow"[..], b"beam", b"hand", b""] {
             for hotx in 0..64 {
-                assert!(cursor_content_id(32, 32, hotx, 0, colors) <= MAX_SAFE_INTEGER);
+                let shape = CursorData {
+                    width: 32,
+                    height: 32,
+                    hotx,
+                    colors: colors.to_vec().into(),
+                    ..Default::default()
+                };
+                assert!(cursor_content_id(&shape) <= MAX_SAFE_INTEGER);
             }
         }
     }

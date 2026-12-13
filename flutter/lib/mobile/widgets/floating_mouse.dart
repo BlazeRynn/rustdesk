@@ -1211,7 +1211,8 @@ class CursorPaint extends StatelessWidget {
       return const Offstage();
     }
     return CustomPaint(
-      painter: ImagePainter(image: image, x: -hotx, y: -hoty, scale: scale),
+      painter: cursorModel.xorCursor?.painter(-hotx, -hoty, scale) ??
+          ImagePainter(image: image, x: -hotx, y: -hoty, scale: scale),
     );
   }
 }

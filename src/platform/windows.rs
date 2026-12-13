@@ -286,13 +286,7 @@ pub fn get_cursor_data(hcursor: u64) -> ResultType<CursorData> {
         let do_outline;
         if ii.is_color() {
             get_rich_cursor_data(ii.0.hbmColor, width, height, &mut cbits)?;
-            do_outline = fix_cursor_mask(
-                &mut mbits,
-                &mut cbits,
-                width as _,
-                height as _,
-                bm_mask.bmWidthBytes as _,
-            );
+            do_outline = fix_cursor_mask(&mbits, &mut cbits, width as _, bm_mask.bmWidthBytes as _);
         } else {
             do_outline = handleMask(
                 cbits.as_mut_ptr(),
@@ -303,7 +297,16 @@ pub fn get_cursor_data(hcursor: u64) -> ResultType<CursorData> {
                 bm_mask.bmHeight,
             ) > 0;
         }
+        let mut xor_cursor = Vec::new();
         if do_outline {
+            xor_cursor = hbb_common::compress::compress(&cbits);
+            // Ordinary RGBA cannot express XOR. Keep the black-and-white
+            // outline for peers that only display the portable shape.
+            for pixel in cbits.chunks_exact_mut(4) {
+                if pixel[3] == 0 && pixel[..3] != [0, 0, 0] {
+                    pixel.copy_from_slice(&[0, 0, 0, 255]);
+                }
+            }
             let mut outline = Vec::new();
             outline.resize(((width + 2) * (height + 2) * 4) as _, 0);
             drawOutline(
@@ -323,6 +326,7 @@ pub fn get_cursor_data(hcursor: u64) -> ResultType<CursorData> {
         Ok(CursorData {
             id: hcursor,
             colors: cbits.into(),
+            xor_cursor: xor_cursor.into(),
             hotx: ii.0.xHotspot as _,
             hoty: ii.0.yHotspot as _,
             width: width as _,
@@ -448,96 +452,27 @@ fn get_rich_cursor_data(
     Ok(())
 }
 
-fn fix_cursor_mask(
-    mbits: &mut Vec<u8>,
-    cbits: &mut Vec<u8>,
-    width: usize,
-    height: usize,
-    bm_width_bytes: usize,
-) -> bool {
-    let mut pix_idx = 0;
-    for _ in 0..height {
-        for _ in 0..width {
-            if cbits[pix_idx + 3] != 0 {
-                return false;
-            }
-            pix_idx += 4;
-        }
+// get_di_bits returns RGBA. For legacy cursors only, a set AND bit means
+// XOR the RGB operand with the destination (zero leaves it transparent).
+fn fix_cursor_mask(mask: &[u8], pixels: &mut [u8], width: usize, stride: usize) -> bool {
+    if pixels.chunks_exact(4).any(|pixel| pixel[3] != 0) {
+        return false;
     }
 
-    let packed_width_bytes = (width + 7) >> 3;
-    let bm_size = mbits.len();
-    let c_size = cbits.len();
-
-    // Pack and invert bitmap data (mbits)
-    // borrow from tigervnc
-    for y in 0..height {
-        for x in 0..packed_width_bytes {
-            let a = y * packed_width_bytes + x;
-            let b = y * bm_width_bytes + x;
-            if a < bm_size && b < bm_size {
-                mbits[a] = !mbits[b];
+    let mut has_xor = false;
+    for (row, bits) in pixels
+        .chunks_exact_mut(width * 4)
+        .zip(mask.chunks_exact(stride))
+    {
+        for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
+            if bits[x / 8] & (0x80 >> (x % 8)) == 0 {
+                pixel[3] = 255;
+            } else if pixel[..3] != [0, 0, 0] {
+                has_xor = true;
             }
         }
     }
-
-    // Replace "inverted background" bits with black color to ensure
-    // cross-platform interoperability. Not beautiful but necessary code.
-    // borrow from tigervnc
-    let bytes_row = width << 2;
-    for y in 0..height {
-        let mut bitmask: u8 = 0x80;
-        for x in 0..width {
-            let mask_idx = y * packed_width_bytes + (x >> 3);
-            if mask_idx < bm_size {
-                let pix_idx = y * bytes_row + (x << 2);
-                if (mbits[mask_idx] & bitmask) == 0 {
-                    for b1 in 0..4 {
-                        let a = pix_idx + b1;
-                        if a < c_size {
-                            if cbits[a] != 0 {
-                                mbits[mask_idx] ^= bitmask;
-                                for b2 in b1..4 {
-                                    let b = pix_idx + b2;
-                                    if b < c_size {
-                                        cbits[b] = 0x00;
-                                    }
-                                }
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            bitmask >>= 1;
-            if bitmask == 0 {
-                bitmask = 0x80;
-            }
-        }
-    }
-
-    // borrow from noVNC
-    let mut pix_idx = 0;
-    for y in 0..height {
-        for x in 0..width {
-            let mask_idx = y * packed_width_bytes + (x >> 3);
-            let mut alpha = 255;
-            if mask_idx < bm_size {
-                if (mbits[mask_idx] << (x & 0x7)) & 0x80 == 0 {
-                    alpha = 0;
-                }
-            }
-            let a = cbits[pix_idx + 2];
-            let b = cbits[pix_idx + 1];
-            let c = cbits[pix_idx];
-            cbits[pix_idx] = a;
-            cbits[pix_idx + 1] = b;
-            cbits[pix_idx + 2] = c;
-            cbits[pix_idx + 3] = alpha;
-            pix_idx += 4;
-        }
-    }
-    return true;
+    has_xor
 }
 
 define_windows_service!(ffi_service_main, service_main);
@@ -5009,6 +4944,24 @@ pub(super) fn get_pids_with_first_arg_by_wmic<S1: AsRef<str>, S2: AsRef<str>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn masked_color_cursor_keeps_rgba_and_transparency() {
+        let mut pixels = vec![250, 52, 18, 0, 0, 0, 0, 0, 18, 52, 250, 0, 0, 0, 0, 0];
+        let outline = fix_cursor_mask(&[0x40, 0, 0x40, 0], &mut pixels, 2, 2);
+        assert_eq!(
+            pixels,
+            [250, 52, 18, 255, 0, 0, 0, 0, 18, 52, 250, 255, 0, 0, 0, 0]
+        );
+        assert!(!outline);
+    }
+
+    #[test]
+    fn masked_cursor_keeps_the_xor_operand_separate_from_solid_pixels() {
+        let mut pixels = [255, 255, 255, 0, 18, 52, 250, 0, 0, 0, 0, 0];
+        assert!(fix_cursor_mask(&[0xa0, 0], &mut pixels, 3, 2));
+        assert_eq!(pixels, [255, 255, 255, 0, 18, 52, 250, 255, 0, 0, 0, 0]);
+    }
 
     #[test]
     fn vbs_files_use_utf16le_with_bom_and_crlf() {
