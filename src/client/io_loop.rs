@@ -1634,7 +1634,14 @@ impl<T: InvokeUiSession> Remote<T> {
         let trendings: Vec<_> = displays.iter().map(|k| fps_trending(*k)).collect();
         let should_decrease = trendings.iter().any(|v| *v == Some(false));
         let should_increase = !should_decrease && trendings.iter().any(|v| *v == Some(true));
-        if last_auto_fps.is_none() || should_decrease || should_increase {
+        let fixed = {
+            let lc = self.handler.lc.read().unwrap();
+            lc.features
+                .as_ref()
+                .is_some_and(|features| features.fixed_fps)
+                && lc.get_toggle_option(base::config::keys::OPTION_FIXED_FPS)
+        };
+        if !fixed && (last_auto_fps.is_none() || should_decrease || should_increase) {
             // limited_fps to ensure decoding is faster than encoding
             let mut auto_fps = limited_fps;
             if should_decrease && limited_fps < max_queue_len {

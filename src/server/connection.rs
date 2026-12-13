@@ -2198,6 +2198,7 @@ impl Connection<'_> {
         pi.sas_enabled = sas_enabled;
         pi.features = Some(Features {
             privacy_mode: privacy_mode::is_privacy_mode_supported(),
+            fixed_fps: true,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             terminal,
             ..Default::default()
@@ -5117,6 +5118,12 @@ impl Connection<'_> {
                 .unwrap()
                 .user_custom_fps(self.inner.id(), o.custom_fps as _);
         }
+        if let Ok(mode @ (BoolOption::Yes | BoolOption::No)) = o.fixed_fps.enum_value() {
+            video_service::VIDEO_QOS
+                .lock()
+                .unwrap()
+                .user_fixed_fps(self.inner.id(), mode == BoolOption::Yes);
+        }
         if let Some(q) = o.supported_decoding.clone().take() {
             scrap::codec::Encoder::update(scrap::codec::EncodingUpdate::Update(self.inner.id(), q));
         }
@@ -6242,6 +6249,7 @@ impl Connection<'_> {
             && option.image_quality.enum_value() == Ok(ImageQuality::NotSet)
             && option.custom_image_quality == 0
             && option.custom_fps == 0
+            && Self::is_bool_option_not_set(option.fixed_fps)
             && Self::is_bool_option_not_set(option.lock_after_session_end)
             && Self::is_bool_option_not_set(option.show_remote_cursor)
             && Self::is_bool_option_not_set(option.privacy_mode)
@@ -6373,6 +6381,9 @@ impl Connection<'_> {
         if option.custom_fps >= 0 {
             scoped.custom_fps = option.custom_fps;
         }
+        if option.fixed_fps.enum_value().is_ok() {
+            scoped.fixed_fps = option.fixed_fps;
+        }
         scoped.supported_decoding = option.supported_decoding.clone();
         if let Ok(value) = option.disable_audio.enum_value() {
             scoped.disable_audio = value.into();
@@ -6403,6 +6414,7 @@ impl Connection<'_> {
         option.image_quality.enum_value() != Ok(ImageQuality::NotSet)
             || option.custom_image_quality != 0
             || option.custom_fps != 0
+            || !Self::is_bool_option_not_set(option.fixed_fps)
             || option.supported_decoding.is_some()
             || !Self::is_bool_option_not_set(option.lock_after_session_end)
             || !Self::is_bool_option_not_set(option.show_remote_cursor)

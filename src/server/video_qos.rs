@@ -262,6 +262,7 @@ impl UserDelay {
 struct UserData {
     auto_adjust_fps: Option<u32>, // reserve for compatibility
     custom_fps: Option<u32>,
+    fixed_fps: bool,
     quality: Option<(i64, Quality)>, // (time, quality)
     delay: UserDelay,
     record: bool,
@@ -272,6 +273,9 @@ impl UserData {
     // The frame rate this viewer asked for, from its custom or auto-adjust limit.
     fn fps_cap(&self) -> u32 {
         let mut fps = self.custom_fps.unwrap_or(FPS);
+        if self.fixed_fps {
+            return fps.clamp(MIN_FPS, MAX_FPS);
+        }
         if let Some(auto_adjust_fps) = self.auto_adjust_fps {
             if fps == 0 || auto_adjust_fps < fps {
                 fps = auto_adjust_fps;
@@ -343,6 +347,10 @@ impl VideoQoS {
     // Calculate seconds per frame based on current FPS
     pub fn spf(&self) -> Duration {
         Duration::from_secs_f32(1. / (self.fps() as f32))
+    }
+
+    pub fn fixed_fps(&self) -> bool {
+        !self.users.is_empty() && self.users.values().all(|user| user.fixed_fps)
     }
 
     // Get current FPS within valid range
@@ -420,6 +428,17 @@ impl VideoQoS {
         }
         if let Some(user) = self.users.get_mut(&id) {
             user.custom_fps = Some(fps);
+            if user.fixed_fps {
+                self.adjust_fps();
+            }
+        }
+    }
+
+    pub fn user_fixed_fps(&mut self, id: i32, fixed: bool) {
+        if let Some(user) = self.users.get_mut(&id) {
+            user.fixed_fps = fixed;
+            user.auto_adjust_fps = None;
+            self.adjust_fps();
         }
     }
 
@@ -664,7 +683,7 @@ impl VideoQoS {
     }
 
     #[inline]
-    fn highest_fps(&self) -> u32 {
+    pub(super) fn highest_fps(&self) -> u32 {
         self.users
             .values()
             .map(|u| u.fps_cap())
@@ -817,10 +836,15 @@ impl VideoQoS {
     // Adjust fps based on network delay and user response time
     fn adjust_fps(&mut self) {
         let highest_fps = self.highest_fps();
+        if self.fixed_fps() {
+            self.fps = highest_fps;
+            return;
+        }
         // Get minimum fps from all users
         let mut fps = self
             .users
             .iter()
+            .filter(|(_, user)| !user.fixed_fps)
             .map(|u| u.1.delay.fps.unwrap_or(INIT_FPS))
             .min()
             .unwrap_or(INIT_FPS);
@@ -828,8 +852,9 @@ impl VideoQoS {
         // Every viewer inside its first second keeps the stream at INIT_FPS to
         // ensure stability; each viewer carries its own start-up clock.
         if self.users.values().any(|u| {
-            u.joined_at
-                .is_some_and(|joined| self.since(joined).as_secs() < 1)
+            !u.fixed_fps
+                && u.joined_at
+                    .is_some_and(|joined| self.since(joined).as_secs() < 1)
         }) {
             fps = fps.min(INIT_FPS);
         }
@@ -885,6 +910,27 @@ impl RttCalculator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_target_ignores_delay_and_respects_other_viewers() {
+        let mut qos = VideoQoS::default();
+        qos.on_connection_open(1);
+        qos.user_custom_fps(1, 60);
+        qos.user_fixed_fps(1, true);
+        qos.user_network_delay(1, 10);
+        qos.user_delay_response_elapsed(1, 3000);
+        assert_eq!(qos.fps(), 60);
+        qos.user_custom_fps(1, 45);
+        assert_eq!(qos.fps(), 45);
+        qos.on_connection_open(2);
+        qos.user_custom_fps(2, 30);
+        qos.user_fixed_fps(2, true);
+        assert_eq!(qos.fps(), 30);
+        qos.on_connection_close(2);
+        assert_eq!(qos.fps(), 45);
+        qos.user_fixed_fps(1, false);
+        assert!(qos.fps() <= INIT_FPS);
+    }
 
     fn stable_qos() -> VideoQoS {
         let mut qos = VideoQoS::default();

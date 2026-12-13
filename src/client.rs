@@ -3209,7 +3209,22 @@ impl LoginConfigHandler {
     pub fn toggle_option(&mut self, name: String) -> Option<Message> {
         let mut option = OptionMessage::default();
         let mut config = self.load_config();
-        if name == "show-remote-cursor" {
+        if name == keys::OPTION_FIXED_FPS {
+            let fixed = !self.get_toggle_option(&name);
+            if fixed {
+                config.options.insert(name.clone(), "Y".into());
+            } else {
+                config.options.remove(&name);
+            }
+            option.fixed_fps = if fixed {
+                BoolOption::Yes
+            } else {
+                BoolOption::No
+            }
+            .into();
+            option.custom_fps = self.frame_rate_target();
+            *self.custom_fps.lock().unwrap() = Some(option.custom_fps as usize);
+        } else if name == "show-remote-cursor" {
             config.show_remote_cursor.v = !config.show_remote_cursor.v;
             option.show_remote_cursor = (if config.show_remote_cursor.v {
                 BoolOption::Yes
@@ -3360,6 +3375,20 @@ impl LoginConfigHandler {
         &mut self.config
     }
 
+    fn frame_rate_target(&self) -> i32 {
+        let fps = self
+            .options
+            .get(keys::OPTION_CUSTOM_FPS)
+            .and_then(|value| value.parse::<i32>().ok())
+            .filter(|fps| (5..=120).contains(fps))
+            .unwrap_or(60);
+        if crate::using_public_server() && self.direct != Some(true) {
+            fps.min(30)
+        } else {
+            fps
+        }
+    }
+
     /// Get [`OptionMessage`] of the current [`LoginConfigHandler`].
     /// Return `None` if there's no option, for example, when the session is only for file transfer.
     ///
@@ -3407,6 +3436,11 @@ impl LoginConfigHandler {
                 msg.custom_fps = custom_fps;
                 *self.custom_fps.lock().unwrap() = Some(custom_fps as _);
             }
+        }
+        if self.get_toggle_option(keys::OPTION_FIXED_FPS) {
+            msg.fixed_fps = BoolOption::Yes.into();
+            msg.custom_fps = self.frame_rate_target();
+            *self.custom_fps.lock().unwrap() = Some(msg.custom_fps as usize);
         }
         let view_only = self.get_toggle_option("view-only");
         if view_only {

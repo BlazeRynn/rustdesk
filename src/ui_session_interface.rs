@@ -7,11 +7,9 @@ use crate::{
     ui_interface::use_texture_render,
 };
 use async_trait::async_trait;
-#[cfg(all(target_os = "windows", not(feature = "flutter")))]
-use base::config::keys;
 #[cfg(not(feature = "flutter"))]
 use base::fs;
-use base::message_proto::*;
+use base::{config::keys, message_proto::*};
 #[cfg(feature = "flutter")]
 use bytes::Bytes;
 use hbb_common::{
@@ -497,7 +495,13 @@ impl<T: InvokeUiSession> Session<T> {
         if let Some(msg) = msg {
             self.send(Data::Message(msg));
         }
-        if value != "custom" {
+        if value != "custom"
+            && !self
+                .lc
+                .read()
+                .unwrap()
+                .get_toggle_option(keys::OPTION_FIXED_FPS)
+        {
             let custom_fps = *self.lc.read().unwrap().custom_fps.lock().unwrap();
             if custom_fps.unwrap_or(30) != 30 {
                 // non custom quality use 30 fps

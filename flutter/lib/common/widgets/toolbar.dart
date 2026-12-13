@@ -1200,6 +1200,22 @@ Future<List<TToggleMenu>> toolbarDisplayToggle(
         child: Text(translate('Use all my displays for the remote session'))));
   }
 
+  if (isDefaultConn && pi.features.fixedFps) {
+    final fixed = bind.sessionGetToggleOptionSync(
+        sessionId: sessionId, arg: kOptionFixedFps);
+    final saved =
+        await bind.sessionGetOption(sessionId: sessionId, arg: 'custom-fps');
+    final target = int.tryParse(saved ?? '') ?? 60;
+    v.add(TToggleMenu(
+        value: fixed,
+        onChanged: (value) async {
+          if (value == null || value == fixed) return;
+          await bind.sessionToggleOption(
+              sessionId: sessionId, value: kOptionFixedFps);
+        },
+        child: Text('${translate('Fixed frame rate')} ($target FPS)')));
+  }
+
   // 444
   final codec_format = ffi.qualityMonitorModel.data.codecFormat;
   if (versionCmp(pi.version, "1.2.4") >= 0 &&

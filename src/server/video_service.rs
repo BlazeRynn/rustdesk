@@ -748,11 +748,12 @@ fn run(vs: VideoService) -> ResultType<()> {
         capture_height,
     );
     let (mut second_instant, mut send_counter) = (Instant::now(), 0);
+    let mut next_capture = None;
 
     while sp.ok() {
         #[cfg(windows)]
         check_uac_switch(c.privacy_mode_id, c._capturer_privacy_mode_id)?;
-        check_qos(
+        let fixed_fps = check_qos(
             &mut encoder,
             &mut quality,
             &mut spf,
@@ -934,7 +935,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                         }
                     }
                 }
-                if !encoder.latency_free() && yuv.len() > 0 {
+                if !fixed_fps && !encoder.latency_free() && yuv.len() > 0 {
                     // yun.len() > 0 means the frame is not texture.
                     if repeat_encode_counter < repeat_encode_max {
                         repeat_encode_counter += 1;
@@ -957,15 +958,17 @@ fn run(vs: VideoService) -> ResultType<()> {
                         send_counter += 1;
                     }
                 }
-                static_refresh.try_encode(
-                    &yuv,
-                    spf,
-                    quality,
-                    now,
-                    ms,
-                    &mut encoder,
-                    &mut frame_controller,
-                )?;
+                if !fixed_fps {
+                    static_refresh.try_encode(
+                        &yuv,
+                        spf,
+                        quality,
+                        now,
+                        ms,
+                        &mut encoder,
+                        &mut frame_controller,
+                    )?;
+                }
             }
             Err(err) => {
                 #[cfg(windows)]
@@ -1028,8 +1031,20 @@ fn run(vs: VideoService) -> ResultType<()> {
         let elapsed = now.elapsed();
         // may need to enable frame(timeout)
         log::trace!("{:?} {:?}", time::Instant::now(), elapsed);
-        if elapsed < spf {
+        if fixed_fps {
+            // Anchor ticks to the previous deadline to avoid accumulating sleep jitter.
+            // A slow capture skips its missed tick; never queue duplicate frames.
+            let deadline = next_capture.unwrap_or(now) + spf;
+            let finished = Instant::now();
+            next_capture = Some(deadline.max(finished));
+            if deadline > finished {
+                std::thread::sleep(deadline - finished);
+            }
+        } else if elapsed < spf {
+            next_capture = None;
             std::thread::sleep(spf - elapsed);
+        } else {
+            next_capture = None;
         }
     }
 
@@ -1501,7 +1516,7 @@ fn check_qos(
     send_counter: &mut usize,
     second_instant: &mut Instant,
     name: &str,
-) -> ResultType<()> {
+) -> ResultType<bool> {
     let mut video_qos = VIDEO_QOS.lock().unwrap();
     *spf = video_qos.spf();
     if *ratio != video_qos.ratio() {
@@ -1526,8 +1541,7 @@ fn check_qos(
         video_qos.update_display_data(&name, *send_counter);
         *send_counter = 0;
     }
-    drop(video_qos);
-    Ok(())
+    Ok(video_qos.fixed_fps())
 }
 
 pub fn set_take_screenshot(source: VideoSource, display_idx: usize, sid: String, tx: Sender) {

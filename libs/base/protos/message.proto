@@ -104,6 +104,7 @@ message Features {
   bool privacy_mode = 1;
   bool terminal = 2;
   bool port_forward_mux = 3;
+  bool fixed_fps = 4;
 }
 
 message CodecAbility {
@@ -703,6 +704,7 @@ message OptionMessage {
   BoolOption disable_camera = 17;
   BoolOption terminal_persistent = 18;
   BoolOption show_my_cursor = 19;
+  BoolOption fixed_fps = 20;
 }
 
 message TestDelay {
