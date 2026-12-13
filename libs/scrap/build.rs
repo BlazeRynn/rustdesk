@@ -244,7 +244,20 @@ fn main() {
     env::remove_var("CARGO_CFG_TARGET_FEATURE");
     env::set_var("CARGO_CFG_TARGET_FEATURE", "crt-static");
 
-    find_package("libyuv");
+    let includes = find_package("libyuv");
+    println!("cargo:rustc-check-cfg=cfg(hevc444)");
+    if target_os == "windows"
+        && env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64")
+        && cfg!(feature = "hwcodec")
+    {
+        println!("cargo:rustc-cfg=hevc444");
+        println!("cargo:rerun-if-changed=src/common/hevc444.cpp");
+        cc::Build::new()
+            .cpp(true)
+            .includes(includes)
+            .file("src/common/hevc444.cpp")
+            .compile("hevc444");
+    }
     gen_vcpkg_package("libvpx", "vpx_ffi.h", "vpx_ffi.rs", "^[vV].*");
     gen_vcpkg_package("aom", "aom_ffi.h", "aom_ffi.rs", "^(aom|AOM|OBU|AV1).*");
     gen_vcpkg_package("libyuv", "yuv_ffi.h", "yuv_ffi.rs", ".*");

@@ -2199,6 +2199,7 @@ impl Connection<'_> {
         pi.features = Some(Features {
             privacy_mode: privacy_mode::is_privacy_mode_supported(),
             fixed_fps: true,
+            true_color_fallback: true,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             terminal,
             ..Default::default()
@@ -6012,6 +6013,7 @@ impl Connection<'_> {
             || usable.av1 != last.av1
             || usable.h264 != last.h264
             || usable.h265 != last.h265
+            || usable.i444 != last.i444
         {
             let mut misc: Misc = Misc::new();
             let supported_encoding = SupportedEncoding {
@@ -6019,6 +6021,7 @@ impl Connection<'_> {
                 av1: usable.av1,
                 h264: usable.h264,
                 h265: usable.h265,
+                i444: usable.i444,
                 ..last.clone()
             };
             log::info!("update supported encoding: {:?}", supported_encoding);

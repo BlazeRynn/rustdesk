@@ -787,9 +787,20 @@ fn run(vs: VideoService) -> ResultType<()> {
             log::info!("switch due to portable service running changed");
             bail!("SWITCH");
         }
-        if Encoder::use_i444(&encoder_cfg) != use_i444 {
+        let wants_i444 = if codec_format == CodecFormat::H265 {
+            Encoder::use_hevc444()
+        } else {
+            Encoder::use_i444(&encoder_cfg)
+        };
+        if wants_i444 != use_i444 {
             log::info!("switch due to i444 changed");
             bail!("SWITCH");
+        }
+        #[cfg(all(windows, target_arch = "x86_64", feature = "hwcodec"))]
+        if let EncoderCfg::Hevc444(config) = &encoder_cfg {
+            if fixed_fps && config.fps != VIDEO_QOS.lock().unwrap().highest_fps() {
+                bail!("SWITCH");
+            }
         }
         #[cfg(all(windows, feature = "vram"))]
         if c.is_gdi() && encoder.input_texture() {
@@ -1133,6 +1144,16 @@ fn get_encoder_config(
     // https://www.wowza.com/community/t/the-correct-keyframe-interval-in-obs-studio/95162
     let keyframe_interval = if record { Some(240) } else { None };
     let negotiated_codec = Encoder::negotiated_codec();
+    #[cfg(all(windows, target_arch = "x86_64", feature = "hwcodec"))]
+    if negotiated_codec == CodecFormat::H265 && Encoder::use_hevc444() {
+        return EncoderCfg::Hevc444(scrap::codec::Hevc444Config {
+            width: c.width,
+            height: c.height,
+            fps: VIDEO_QOS.lock().unwrap().highest_fps(),
+            quality,
+            keyframe_interval,
+        });
+    }
     match negotiated_codec {
         CodecFormat::H264 | CodecFormat::H265 => {
             #[cfg(feature = "vram")]

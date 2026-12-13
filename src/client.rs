@@ -2662,8 +2662,16 @@ impl VideoHandler {
         None
     }
 
-    /// Create a new video handler.
-    pub fn new(format: CodecFormat, _display: usize) -> Self {
+    fn stream(vf: &VideoFrame) -> (CodecFormat, bool) {
+        let format = CodecFormat::from(vf);
+        (
+            format,
+            format == CodecFormat::H265 && vf.chroma == Chroma::I444.into(),
+        )
+    }
+
+    fn new(vf: &VideoFrame, _display: usize) -> Self {
+        let (format, hevc444) = Self::stream(vf);
         let luid = Self::get_adapter_luid();
         log::info!("new video handler for display #{_display}, format: {format:?}, luid: {luid:?}");
         let rgba_format =
@@ -2673,7 +2681,7 @@ impl VideoHandler {
                 ImageFormat::ARGB
             };
         VideoHandler {
-            decoder: Decoder::new(format, luid),
+            decoder: Decoder::new_for_stream(format, luid, hevc444),
             rgb: ImageRgb::new(rgba_format, crate::get_dst_align_rgba()),
             texture: Default::default(),
             recorder: Default::default(),
@@ -2692,9 +2700,9 @@ impl VideoHandler {
         pixelbuffer: &mut bool,
         chroma: &mut Option<Chroma>,
     ) -> ResultType<bool> {
-        let format = CodecFormat::from(&vf);
-        if format != self.decoder.format() {
-            self.reset(Some(format));
+        let stream = Self::stream(&vf);
+        if stream != (self.decoder.format(), self.decoder.is_hevc444()) {
+            self.reset(Some(stream));
         }
         match &vf.union {
             Some(frame) => {
@@ -2739,7 +2747,9 @@ impl VideoHandler {
     }
 
     /// Reset the decoder, change format if it is Some
-    pub fn reset(&mut self, format: Option<CodecFormat>) {
+    fn reset(&mut self, stream: Option<(CodecFormat, bool)>) {
+        let (format, hevc444) =
+            stream.unwrap_or((self.decoder.format(), self.decoder.is_hevc444()));
         log::info!(
             "reset video handler for display #{}, format: {format:?}",
             self._display
@@ -2747,8 +2757,7 @@ impl VideoHandler {
         #[cfg(target_os = "macos")]
         self.rgb.set_align(crate::get_dst_align_rgba());
         let luid = Self::get_adapter_luid();
-        let format = format.unwrap_or(self.decoder.format());
-        self.decoder = Decoder::new(format, luid);
+        self.decoder = Decoder::new_for_stream(format, luid, hevc444);
         self.fail_counter = 0;
         self.first_frame = true;
     }
@@ -2878,6 +2887,7 @@ pub struct LoginConfigHandler {
     pub custom_fps: Arc<Mutex<Option<usize>>>,
     pub adapter_luid: Option<i64>,
     pub mark_unsupported: Vec<CodecFormat>,
+    hevc444_failed: bool,
     pub selected_windows_session_id: Option<u32>,
     pub peer_info: Option<PeerInfo>,
     password_source: PasswordSource, // where the sent password comes from
@@ -2982,6 +2992,7 @@ impl LoginConfigHandler {
         }
         self.session_id = sid;
         self.supported_encoding = Default::default();
+        self.hevc444_failed = false;
         self.clear_restarting_remote_device();
         // Three scopes: what was decided about this PEER, what this CLIENT is set up as (proxy),
         // and what its TRANSPORT forces (ws). Only the first may be written back to the peer's
@@ -3475,12 +3486,18 @@ impl LoginConfigHandler {
     }
 
     pub fn get_supported_decoding(&self) -> SupportedDecoding {
-        Decoder::supported_decodings(
+        let mut decoding = Decoder::supported_decodings(
             Some(&self.id),
             use_texture_render(),
             self.adapter_luid,
             &self.mark_unsupported,
-        )
+        );
+        if self.hevc444_failed {
+            if let Some(i444) = decoding.i444.as_mut() {
+                i444.h265 = false;
+            }
+        }
+        decoding
     }
 
     /// Parse the image quality option.
@@ -3937,12 +3954,7 @@ impl LoginConfigHandler {
     }
 
     pub fn update_supported_decodings(&self) -> Message {
-        let decoding = scrap::codec::Decoder::supported_decodings(
-            Some(&self.id),
-            use_texture_render(),
-            self.adapter_luid,
-            &self.mark_unsupported,
-        );
+        let decoding = self.get_supported_decoding();
         let mut misc = Misc::new();
         misc.set_option(OptionMessage {
             supported_decoding: hbb_common::protobuf::MessageField::some(decoding),
@@ -4078,9 +4090,8 @@ pub fn start_video_thread<F, T>(
                         };
                         let display = vf.display as usize;
                         let start = std::time::Instant::now();
-                        let format = CodecFormat::from(&vf);
                         if video_handler.is_none() {
-                            let mut handler = VideoHandler::new(format, display);
+                            let mut handler = VideoHandler::new(&vf, display);
                             let record_state = session.lc.read().unwrap().record_state;
                             let record_permission = session.lc.read().unwrap().record_permission;
                             let id = session.lc.read().unwrap().id.clone();
@@ -4092,7 +4103,8 @@ pub fn start_video_thread<F, T>(
                         if let Some(handler) = video_handler.as_mut() {
                             let mut pixelbuffer = true;
                             let mut tmp_chroma = None;
-                            let format_changed = handler.decoder.format() != format;
+                            let format_changed = VideoHandler::stream(&vf)
+                                != (handler.decoder.format(), handler.decoder.is_hevc444());
                             match handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma) {
                                 Ok(true) => {
                                     video_callback(
@@ -4145,7 +4157,10 @@ pub fn start_video_thread<F, T>(
                             {
                                 let mut lc = session.lc.write().unwrap();
                                 let format = handler.decoder.format();
-                                if !lc.mark_unsupported.contains(&format) {
+                                if handler.decoder.is_hevc444() {
+                                    should_update_supported = !lc.hevc444_failed;
+                                    lc.hevc444_failed = true;
+                                } else if !lc.mark_unsupported.contains(&format) {
                                     lc.mark_unsupported.push(format);
                                     should_update_supported = true;
                                     log::info!("mark {format:?} decoder as unsupported, valid:{}, fail_counter:{}, all unsupported:{:?}", handler.decoder.valid(), handler.fail_counter, lc.mark_unsupported);

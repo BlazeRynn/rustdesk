@@ -1465,6 +1465,7 @@ class FfiModel with ChangeNotifier {
       Map<String, dynamic> features = json.decode(evt['features']);
       _pi.features.privacyMode = features['privacy_mode'] == true;
       _pi.features.fixedFps = features['fixed_fps'] == true;
+      _pi.features.trueColorFallback = features['true_color_fallback'] == true;
       if (!isCache) {
         handleResolutions(peerId, evt["resolutions"]);
       }
@@ -4564,6 +4565,7 @@ class Resolution {
 class Features {
   bool privacyMode = false;
   bool fixedFps = false;
+  bool trueColorFallback = false;
 }
 
 const kInvalidDisplayIndex = -1;

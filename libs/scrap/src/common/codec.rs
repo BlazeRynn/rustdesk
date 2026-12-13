@@ -5,6 +5,10 @@ use std::{
     time::Instant,
 };
 
+#[cfg(hevc444)]
+pub use crate::hevc444::Config as Hevc444Config;
+#[cfg(hevc444)]
+use crate::hevc444::{self, NvDecoder, NvEncoder};
 #[cfg(feature = "hwcodec")]
 use crate::hwcodec::*;
 #[cfg(feature = "mediacodec")]
@@ -47,8 +51,68 @@ lazy_static::lazy_static! {
 
 pub const ENCODE_NEED_SWITCH: &'static str = "ENCODE_NEED_SWITCH";
 
+#[cfg(hevc444)]
+static HEVC444_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn hevc444_available() -> bool {
+    #[cfg(hevc444)]
+    {
+        enable_hwcodec_option()
+            && !HEVC444_FAILED.load(std::sync::atomic::Ordering::Relaxed)
+            && hevc444::capabilities().0
+    }
+    #[cfg(not(hevc444))]
+    false
+}
+
+fn true_color_codec(preference: PreferCodec, common: &CodecAbility) -> Option<CodecFormat> {
+    match preference {
+        PreferCodec::VP9 if common.vp9 => Some(CodecFormat::VP9),
+        PreferCodec::AV1 if common.av1 => Some(CodecFormat::AV1),
+        _ if common.h265 => Some(CodecFormat::H265),
+        _ if common.av1 => Some(CodecFormat::AV1),
+        _ if common.vp9 => Some(CodecFormat::VP9),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod true_color_tests {
+    use super::*;
+
+    #[test]
+    fn true_color_prefers_hardware_and_falls_back_without_subsampling() {
+        let mut common = CodecAbility {
+            h265: true,
+            vp9: true,
+            av1: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            true_color_codec(PreferCodec::Auto, &common),
+            Some(CodecFormat::H265)
+        );
+        assert_eq!(
+            true_color_codec(PreferCodec::VP9, &common),
+            Some(CodecFormat::VP9)
+        );
+        common.h265 = false;
+        assert_eq!(
+            true_color_codec(PreferCodec::H265, &common),
+            Some(CodecFormat::AV1)
+        );
+        common.av1 = false;
+        assert_eq!(
+            true_color_codec(PreferCodec::Auto, &common),
+            Some(CodecFormat::VP9)
+        );
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum EncoderCfg {
+    #[cfg(hevc444)]
+    Hevc444(Hevc444Config),
     VPX(VpxEncoderConfig),
     AOM(AomEncoderConfig),
     #[cfg(feature = "hwcodec")]
@@ -101,6 +165,9 @@ impl DerefMut for Encoder {
 }
 
 pub struct Decoder {
+    #[cfg(hevc444)]
+    hevc444: Option<NvDecoder>,
+    hevc444_stream: bool,
     vp8: Option<VpxDecoder>,
     vp9: Option<VpxDecoder>,
     av1: Option<AomDecoder>,
@@ -134,6 +201,16 @@ impl Encoder {
     pub fn new(config: EncoderCfg, i444: bool) -> ResultType<Encoder> {
         log::info!("new encoder: {config:?}, i444: {i444}");
         match config {
+            #[cfg(hevc444)]
+            EncoderCfg::Hevc444(_) => match NvEncoder::new(config, i444) {
+                Ok(codec) => Ok(Encoder {
+                    codec: Box::new(codec),
+                }),
+                Err(err) => {
+                    Self::disable_hevc444();
+                    Err(err)
+                }
+            },
             EncoderCfg::VPX(_) => Ok(Encoder {
                 codec: Box::new(VpxEncoder::new(config, i444)?),
             }),
@@ -190,6 +267,10 @@ impl Encoder {
             EncodingUpdate::Check => {}
         }
 
+        #[cfg(hevc444)]
+        if decodings.is_empty() {
+            HEVC444_FAILED.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
         let vp8_useable = decodings.len() > 0 && decodings.iter().all(|(_, s)| s.ability_vp8 > 0);
         let av1_useable = decodings.len() > 0
             && decodings.iter().all(|(_, s)| s.ability_av1 > 0)
@@ -234,6 +315,19 @@ impl Encoder {
             _all_support_h264_decoding && (h264vram_encoding || h264hw_encoding.is_some());
         let h265_useable =
             _all_support_h265_decoding && (h265vram_encoding || h265hw_encoding.is_some());
+        let want_color = !decodings.is_empty()
+            && decodings
+                .values()
+                .all(|d| d.prefer_chroma == Chroma::I444.into());
+        let common = CodecAbility {
+            vp9: !decodings.is_empty()
+                && decodings.values().all(|d| d.ability_vp9 > 0 && d.i444.vp9),
+            av1: av1_useable && decodings.values().all(|d| d.i444.av1),
+            h265: decodings.values().all(|d| d.i444.h265)
+                && !decodings.is_empty()
+                && hevc444_available(),
+            ..Default::default()
+        };
         let mut format = ENCODE_CODEC_FORMAT.lock().unwrap();
         let preferences: Vec<_> = decodings
             .iter()
@@ -242,17 +336,11 @@ impl Encoder {
                     || s.prefer == PreferCodec::VP8.into() && vp8_useable
                     || s.prefer == PreferCodec::AV1.into() && av1_useable
                     || s.prefer == PreferCodec::H264.into() && h264_useable
-                    || s.prefer == PreferCodec::H265.into() && h265_useable
+                    || s.prefer == PreferCodec::H265.into()
+                        && (h265_useable || want_color && common.h265)
             })
             .map(|(_, s)| s.prefer)
             .collect();
-        *USABLE_ENCODING.lock().unwrap() = Some(SupportedEncoding {
-            vp8: vp8_useable,
-            av1: av1_useable,
-            h264: h264_useable,
-            h265: h265_useable,
-            ..Default::default()
-        });
         // find the most frequent preference
         let mut counts = Vec::new();
         for pref in &preferences {
@@ -310,6 +398,19 @@ impl Encoder {
             }
             PreferCodec::Auto => auto_codec,
         };
+        if want_color {
+            if let Some(codec) = true_color_codec(preference, &common) {
+                *format = codec;
+            }
+        }
+        *USABLE_ENCODING.lock().unwrap() = Some(SupportedEncoding {
+            vp8: vp8_useable,
+            av1: av1_useable,
+            h264: h264_useable,
+            h265: h265_useable,
+            i444: Some(common).into(),
+            ..Default::default()
+        });
         if decodings.len() > 0 {
             log::info!(
                 "usable: vp8={vp8_useable}, av1={av1_useable}, h264={h264_useable}, h265={h265_useable}",
@@ -336,6 +437,7 @@ impl Encoder {
             i444: Some(CodecAbility {
                 vp9: true,
                 av1: true,
+                h265: hevc444_available(),
                 ..Default::default()
             })
             .into(),
@@ -360,6 +462,8 @@ impl Encoder {
 
     pub fn set_fallback(config: &EncoderCfg) {
         let format = match config {
+            #[cfg(hevc444)]
+            EncoderCfg::Hevc444(_) => CodecFormat::H265,
             EncoderCfg::VPX(vpx) => match vpx.codec {
                 VpxVideoCodecId::VP8 => CodecFormat::VP8,
                 VpxVideoCodecId::VP9 => CodecFormat::VP9,
@@ -400,12 +504,33 @@ impl Encoder {
         }
     }
 
+    #[cfg(hevc444)]
+    pub(crate) fn disable_hevc444() {
+        HEVC444_FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
+        Self::update(EncodingUpdate::Check);
+    }
+
+    pub fn use_hevc444() -> bool {
+        let decodings = PEER_DECODINGS.lock().unwrap();
+        !decodings.is_empty()
+            && decodings
+                .values()
+                .all(|d| d.prefer_chroma == Chroma::I444.into())
+            && USABLE_ENCODING
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|e| e.i444.h265)
+    }
+
     pub fn use_i444(config: &EncoderCfg) -> bool {
-        let decodings = PEER_DECODINGS.lock().unwrap().clone();
+        let decodings = PEER_DECODINGS.lock().unwrap();
         let prefer_i444 = decodings
             .iter()
             .all(|d| d.1.prefer_chroma == Chroma::I444.into());
         let i444_useable = match config {
+            #[cfg(hevc444)]
+            EncoderCfg::Hevc444(_) => true,
             EncoderCfg::VPX(vpx) => match vpx.codec {
                 VpxVideoCodecId::VP8 => false,
                 VpxVideoCodecId::VP9 => decodings.iter().all(|d| d.1.i444.vp9),
@@ -444,6 +569,12 @@ impl Decoder {
             prefer_chroma: prefer_chroma.into(),
             ..Default::default()
         };
+        #[cfg(hevc444)]
+        if prefer_chroma == Chroma::I444 && enable_hwcodec_option() {
+            if let Some(i444) = decoding.i444.as_mut() {
+                i444.h265 = hevc444::capabilities().1;
+            }
+        }
         #[cfg(feature = "hwcodec")]
         {
             decoding.ability_h264 |= if HwRamDecoder::try_get(CodecFormat::H264).is_some() {
@@ -499,6 +630,14 @@ impl Decoder {
     }
 
     pub fn new(format: CodecFormat, _luid: Option<i64>) -> Decoder {
+        Self::new_for_stream(format, _luid, false)
+    }
+
+    pub fn new_for_stream(
+        format: CodecFormat,
+        _luid: Option<i64>,
+        hevc444_stream: bool,
+    ) -> Decoder {
         log::info!("try create new decoder, format: {format:?}, _luid: {_luid:?}");
         let (mut vp8, mut vp9, mut av1) = (None, None, None);
         #[cfg(feature = "hwcodec")]
@@ -508,6 +647,8 @@ impl Decoder {
         #[cfg(feature = "mediacodec")]
         let (mut h264_media_codec, mut h265_media_codec) = (None, None);
         let mut valid = false;
+        #[cfg(hevc444)]
+        let mut hevc444 = None;
 
         match format {
             CodecFormat::VP8 => {
@@ -561,6 +702,17 @@ impl Decoder {
                     valid = h264_media_codec.is_some();
                 }
             }
+            CodecFormat::H265 if hevc444_stream =>
+            {
+                #[cfg(hevc444)]
+                match NvDecoder::new() {
+                    Ok(decoder) => {
+                        hevc444 = Some(decoder);
+                        valid = true;
+                    }
+                    Err(e) => log::error!("create HEVC 4:4:4 decoder failed: {e}"),
+                }
+            }
             CodecFormat::H265 => {
                 #[cfg(feature = "vram")]
                 if !valid && enable_vram_option(false) && _luid.clone().unwrap_or_default() != 0 {
@@ -597,6 +749,9 @@ impl Decoder {
             log::info!("create {format:?} decoder success");
         }
         Decoder {
+            #[cfg(hevc444)]
+            hevc444,
+            hevc444_stream,
             vp8,
             vp9,
             av1,
@@ -625,6 +780,10 @@ impl Decoder {
 
     pub fn valid(&self) -> bool {
         self.valid
+    }
+
+    pub fn is_hevc444(&self) -> bool {
+        self.hevc444_stream
     }
 
     // rgb [in/out] fmt and stride must be set in ImageRgb
@@ -674,6 +833,15 @@ impl Decoder {
             }
             #[cfg(any(feature = "hwcodec", feature = "vram"))]
             video_frame::Union::H265s(h265s) => {
+                #[cfg(hevc444)]
+                if let Some(decoder) = &mut self.hevc444 {
+                    let rendered = decoder.render(h265s, rgb)?;
+                    if rendered {
+                        *_pixelbuffer = true;
+                        *chroma = Some(Chroma::I444);
+                    }
+                    return Ok(rendered);
+                }
                 *chroma = Some(Chroma::I420);
                 #[cfg(feature = "vram")]
                 if let Some(decoder) = &mut self.h265_vram {
