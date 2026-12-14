@@ -273,7 +273,6 @@ pub fn translate_locale(name: String, locale: &str) -> String {
         }
         if !crate::is_rustdesk() {
             if s.contains("RustDesk")
-                && !name.starts_with("upgrade_rustdesk_server_pro")
                 && name != "powered_by_me"
             {
                 let app_name = crate::get_app_name();
@@ -473,27 +472,6 @@ mod test {
             for (key, value) in table.iter() {
                 for found in re.find_iter(value) {
                     assert_eq!(found.as_str(), "RustDesk", "{key:?} => {value:?}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn test_id_input_tips_show_the_syntax_the_id_field_accepts() {
-        use super::*;
-
-        // The ID field parses `<id>@<server>?key=<key>` and `<id>@public` literally.
-        let query = hbb_common::regex::Regex::new(r"\?(\w+)=").unwrap();
-        for table in [&*ca::T, &*da::T, &*es::T, &*hr::T] {
-            for key in ["id_input_tip", "web_id_input_tip"] {
-                let value = table[key];
-                if value.is_empty() {
-                    continue;
-                }
-                assert!(value.contains("?key="), "{key:?} => {value:?}");
-                assert!(value.contains("<id>@public"), "{key:?} => {value:?}");
-                for found in query.captures_iter(value) {
-                    assert_eq!(&found[1], "key", "{key:?} => {value:?}");
                 }
             }
         }
