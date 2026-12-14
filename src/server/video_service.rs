@@ -65,6 +65,8 @@ use std::{
 pub const OPTION_REFRESH: &'static str = "refresh";
 
 mod static_refresh;
+#[cfg(all(windows, target_arch = "x86_64", target_env = "msvc", feature = "hwcodec"))]
+pub(crate) mod wgc;
 
 #[cfg(windows)]
 const DXGI_RECOVERY_LIMIT: usize = 3;
@@ -692,6 +694,8 @@ fn run(vs: VideoService) -> ResultType<()> {
     };
     #[cfg(feature = "vram")]
     c.set_output_texture(encoder.input_texture());
+    #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc", feature = "hwcodec"))]
+    wgc::install(&mut c, vs.source, last_portable_service_running, &encoder_cfg);
     #[cfg(target_os = "android")]
     if vs.source.is_monitor() {
         if let Err(e) = check_change_scale(encoder.is_hardware()) {

@@ -11,6 +11,22 @@ fn build_windows() {
     println!("cargo:rustc-link-lib=WtsApi32");
     println!("cargo:rerun-if-changed={}", file);
     println!("cargo:rerun-if-changed={}", file2);
+    if cfg!(feature = "hwcodec")
+        && std::env::var("TARGET").as_deref() == Ok("x86_64-pc-windows-msvc")
+    {
+        let wgc = "src/platform/windows_wgc.cc";
+        cc::Build::new()
+            .cpp(true)
+            .std("c++20")
+            .flag("/EHsc")
+            .file(wgc)
+            .compile("windows_wgc");
+        println!("cargo:rerun-if-changed={wgc}");
+        println!("cargo:rerun-if-changed=src/platform/windows_wgc_session.h");
+        println!("cargo:rustc-link-lib=windowsapp");
+        println!("cargo:rustc-link-lib=d3d11");
+        println!("cargo:rustc-link-lib=dxgi");
+    }
 }
 
 #[cfg(target_os = "macos")]

@@ -247,15 +247,17 @@ extern "C"
         return IsWindows10OrGreater();
     }
 
-    HANDLE LaunchProcessWin(LPCWSTR cmd, DWORD dwSessionId, BOOL as_user, BOOL show, DWORD *pDwTokenPid)
+    HANDLE LaunchProcessWithAttributesWin(LPCWSTR cmd, DWORD dwSessionId, BOOL as_user, BOOL show,
+                                         DWORD *pDwTokenPid, LPPROC_THREAD_ATTRIBUTE_LIST attributes)
     {
         HANDLE hProcess = NULL;
         HANDLE hToken = NULL;
         if (GetSessionUserTokenWin(&hToken, dwSessionId, as_user, pDwTokenPid))
         {
-            STARTUPINFOW si;
-            ZeroMemory(&si, sizeof si);
-            si.cb = sizeof si;
+            STARTUPINFOEXW startup{};
+            auto &si = startup.StartupInfo;
+            startup.lpAttributeList = attributes;
+            si.cb = attributes ? sizeof startup : sizeof si;
             si.dwFlags = STARTF_USESHOWWINDOW;
             if (show)
             {
@@ -278,7 +280,9 @@ extern "C"
             {
                 dwCreationFlags |= CREATE_UNICODE_ENVIRONMENT;
             }
-            if (CreateProcessAsUserW(hToken, NULL, buf, NULL, NULL, FALSE, dwCreationFlags, lpEnvironment, NULL, &si, &pi))
+            if (attributes)
+                dwCreationFlags |= EXTENDED_STARTUPINFO_PRESENT;
+            if (CreateProcessAsUserW(hToken, NULL, buf, NULL, NULL, attributes != nullptr, dwCreationFlags, lpEnvironment, NULL, &si, &pi))
             {
                 CloseHandle(pi.hThread);
                 hProcess = pi.hProcess;
@@ -288,6 +292,11 @@ extern "C"
                 DestroyEnvironmentBlock(lpEnvironment);
         }
         return hProcess;
+    }
+
+    HANDLE LaunchProcessWin(LPCWSTR cmd, DWORD dwSessionId, BOOL as_user, BOOL show, DWORD *pDwTokenPid)
+    {
+        return LaunchProcessWithAttributesWin(cmd, dwSessionId, as_user, show, pDwTokenPid, nullptr);
     }
 
     // Switch the current thread to the specified desktop

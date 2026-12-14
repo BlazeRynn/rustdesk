@@ -105,6 +105,11 @@ pub fn core_main() -> Option<CoreMainAction> {
         }
         i += 1;
     }
+    #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc", feature = "hwcodec"))]
+    if args.first().map(String::as_str) == Some("--wgc-capture") {
+        crate::server::video_service::wgc::run_helper(&args[1..]);
+        return None;
+    }
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     if args.is_empty() {
         #[cfg(target_os = "linux")]
