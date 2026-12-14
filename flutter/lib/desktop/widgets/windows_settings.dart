@@ -2,6 +2,38 @@ import 'package:flutter/material.dart';
 
 import 'windows_desktop.dart';
 
+class SettingsDisclosure extends StatefulWidget {
+  const SettingsDisclosure(
+      {super.key, required this.label, required this.builder});
+
+  final String label;
+  final WidgetBuilder builder;
+
+  @override
+  State<SettingsDisclosure> createState() => _SettingsDisclosureState();
+}
+
+class _SettingsDisclosureState extends State<SettingsDisclosure> {
+  bool expanded = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      Padding(
+        padding: const EdgeInsets.fromLTRB(8, 8, 8, 0),
+        child: TextButton(
+          onPressed: () => setState(() => expanded = !expanded),
+          child: Row(children: [
+            Expanded(child: Text(widget.label)),
+            Icon(expanded ? Icons.expand_less : Icons.expand_more, size: 18),
+          ]),
+        ),
+      ),
+      if (expanded) widget.builder(context),
+    ]);
+  }
+}
+
 class SettingsSection extends StatelessWidget {
   const SettingsSection(
       {super.key, required this.title, required this.children, this.actions});

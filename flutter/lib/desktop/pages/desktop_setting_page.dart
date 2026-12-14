@@ -63,19 +63,20 @@ enum SettingsTabKey {
 
 class DesktopSettingPage extends StatefulWidget {
   final SettingsTabKey initialTabkey;
+  static final _hasGeneral =
+      bind.mainGetBuildinOption(key: kOptionHideGeneralSetting) != 'Y';
+  static final _hasPrinter = isWindows &&
+      !bind.isDisableSettings() &&
+      bind.mainGetBuildinOption(key: kOptionHideRemotePrinterSetting) != 'Y';
   static final List<SettingsTabKey> tabKeys = [
-    if (bind.mainGetBuildinOption(key: kOptionHideGeneralSetting) != 'Y')
-      SettingsTabKey.general,
+    if (_hasGeneral) SettingsTabKey.general,
     if (!isWeb &&
         !bind.isOutgoingOnly() &&
         !bind.isDisableSettings() &&
         bind.mainGetBuildinOption(key: kOptionHideSecuritySetting) != 'Y')
       SettingsTabKey.safety,
     if (!bind.isIncomingOnly()) SettingsTabKey.display,
-    if (isWindows &&
-        !bind.isDisableSettings() &&
-        bind.mainGetBuildinOption(key: kOptionHideRemotePrinterSetting) != 'Y')
-      SettingsTabKey.printer,
+    if (_hasPrinter && !_hasGeneral) SettingsTabKey.printer,
     SettingsTabKey.about,
   ];
 
@@ -404,6 +405,15 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
 
 //#region pages
 
+List<Widget> _additionalSettings(List<Widget> Function() build) {
+  if (!isWindows) return build();
+  return [
+    SettingsDisclosure(
+        label: translate('More'),
+        builder: (_) => Column(children: build())),
+  ];
+}
+
 class _General extends StatefulWidget {
   const _General({Key? key}) : super(key: key);
 
@@ -426,12 +436,15 @@ class _GeneralState extends State<_General> {
         if (!isWeb) service(),
         theme(),
         _Card(title: 'Language', children: [language()]),
-        if (!isWeb) hwcodec(),
-        if (!isWeb) audio(context),
-        if (!isWeb) record(context),
-        if (!isWeb) WaylandCard(),
-        other(),
-        if (!bind.isIncomingOnly()) keyboardShortcuts(),
+        ..._additionalSettings(() => [
+              if (!isWeb) hwcodec(),
+              if (!isWeb) audio(context),
+              if (!isWeb) record(context),
+              if (!isWeb) WaylandCard(),
+              other(),
+              if (!bind.isIncomingOnly()) keyboardShortcuts(),
+              if (DesktopSettingPage._hasPrinter) const _Printer(),
+            ]),
       ],
     ).marginOnly(bottom: _kListViewBottomMargin);
   }
@@ -936,10 +949,13 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
             preventMouseKeyBuilder(
               block: locked,
               child: Column(children: [
-                permissions(context),
+                if (!isWindows) permissions(context),
                 password(context),
-                _Card(title: '2FA', children: [tfa()]),
-                more(context),
+                ..._additionalSettings(() => [
+                      if (isWindows) permissions(context),
+                      _Card(title: '2FA', children: [tfa()]),
+                      more(context),
+                    ]),
               ]),
             ),
           ],
@@ -1317,7 +1333,7 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
               onChanged: (key) => model.setApproveMode(key),
             ).marginOnly(left: _kContentHMargin),
             if (usePassword) radios[0],
-            if (usePassword)
+            if (usePassword && (!isWindows || tmpEnabled))
               _SubLabeledWidget(
                   context,
                   'One-time password length',
@@ -1327,9 +1343,12 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
                     ],
                   ),
                   enabled: tmpEnabled && !locked),
-            if (usePassword) numericOneTimePassword,
+            if (usePassword && (!isWindows || tmpEnabled))
+              numericOneTimePassword,
             if (usePassword) radios[1],
-            if (usePassword && !isChangePermanentPasswordDisabled())
+            if (usePassword &&
+                (!isWindows || permEnabled) &&
+                !isChangePermanentPasswordDisabled())
               _SubButton('Set permanent password', setPasswordDialog,
                   permEnabled && !locked),
             // if (usePassword)
@@ -1721,17 +1740,20 @@ class _DisplayState extends State<_Display> {
     return ListView(controller: scrollController, children: [
       if (isWindows) ...[
         streamSettings(),
-        _Card(title: 'Display', children: [viewStyle(context), scrollStyle(context)]),
+        _Card(title: 'Display', children: [viewStyle(context)]),
       ] else ...[
         viewStyle(context),
         scrollStyle(context),
         imageQuality(context),
         codec(context),
       ],
-      if (isDesktop) trackpadSpeed(context),
-      if (shouldShowKeyboardModeSetting()) keyboardMode(),
-      if (!isWeb) privacyModeImpl(context),
-      other(context),
+      ..._additionalSettings(() => [
+            if (isWindows) scrollStyle(context).marginOnly(right: 15),
+            if (isDesktop) trackpadSpeed(context),
+            if (shouldShowKeyboardModeSetting()) keyboardMode(),
+            if (!isWeb) privacyModeImpl(context),
+            other(context),
+          ]),
     ]).marginOnly(bottom: _kListViewBottomMargin);
   }
 
@@ -1855,11 +1877,6 @@ class _DisplayState extends State<_Display> {
 
     return _Card(
       title: 'Default Image Quality',
-      title_suffix: [
-        if (!isOptionFixed(kOptionCodecPreference))
-          Text(translate('Automatic codec selection'),
-              style: Theme.of(context).textTheme.bodySmall),
-      ],
       children: [
         DesktopChoiceRow<StreamQuality>(
           title: translate('Image Quality'),
@@ -2160,11 +2177,13 @@ class _Printer extends StatefulWidget {
 class __PrinterState extends State<_Printer> {
   @override
   Widget build(BuildContext context) {
-    final scrollController = ScrollController();
-    return ListView(controller: scrollController, children: [
+    final sections = Column(children: [
       outgoing(context),
       incoming(context),
-    ]).marginOnly(bottom: _kListViewBottomMargin);
+    ]);
+    if (DesktopSettingPage._hasGeneral) return sections;
+    return SingleChildScrollView(child: sections)
+        .marginOnly(bottom: _kListViewBottomMargin);
   }
 
   Widget outgoing(BuildContext context) {

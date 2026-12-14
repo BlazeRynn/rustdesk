@@ -3,6 +3,21 @@ import 'package:flutter_hbb/desktop/widgets/windows_settings.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  testWidgets('More settings are opt-in and can be collapsed again',
+      (tester) async {
+    await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+            body: SettingsDisclosure(
+                label: 'More', builder: (_) => const Text('Hardware codec')))));
+    expect(find.text('Hardware codec'), findsNothing);
+    await tester.tap(find.text('More'));
+    await tester.pumpAndSettle();
+    expect(find.text('Hardware codec'), findsOneWidget);
+    await tester.tap(find.text('More'));
+    await tester.pumpAndSettle();
+    expect(find.text('Hardware codec'), findsNothing);
+  });
+
   testWidgets('Locked switches keep a white thumb and lose the active blue',
       (tester) async {
     for (final theme in [ThemeData.light(), ThemeData.dark()]) {
