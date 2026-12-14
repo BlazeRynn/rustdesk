@@ -52,7 +52,6 @@ pub mod action_id {
     pub const CODEC_AV1: &str                 = "codec_av1";
     pub const CODEC_H264: &str                = "codec_h264";
     pub const CODEC_H265: &str                = "codec_h265";
-    pub const PLUG_OUT_ALL_VIRTUAL_DISPLAYS: &str = "plug_out_all_virtual_displays";
     pub const TOGGLE_RELATIVE_MOUSE_MODE: &str = "toggle_relative_mouse_mode";
     pub const TOGGLE_FOLLOW_REMOTE_CURSOR: &str = "toggle_follow_remote_cursor";
     pub const TOGGLE_FOLLOW_REMOTE_WINDOW: &str = "toggle_follow_remote_window";
@@ -284,6 +283,7 @@ fn reload_from_raw(raw: &str, platform: &str, is_wayland: bool) {
 fn action_available_on_platform(action: &str, platform: &str, is_wayland: bool) -> bool {
     let mobile = matches!(platform, "android" | "ios");
     match action {
+        "plug_out_all_virtual_displays" => false,
         action_id::TOGGLE_RELATIVE_MOUSE_MODE => !mobile && !is_wayland,
         action_id::TOGGLE_FULLSCREEN | action_id::SCREENSHOT | action_id::SWITCH_TAB_NEXT
         | action_id::SWITCH_TAB_PREV | action_id::CLOSE_TAB | action_id::SWITCH_SIDES
@@ -965,6 +965,19 @@ mod tests {
             assert_eq!(match_normalized("m", &[Modifier::Primary], &active), Some(action_id::TOGGLE_MUTE));
         }
         assert_eq!(match_normalized("r", &[Modifier::Primary], &original), Some(action_id::TOGGLE_RELATIVE_MOUSE_MODE));
+    }
+
+    #[test]
+    fn saved_display_removal_shortcut_does_not_capture_keys() {
+        let _guard = CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let raw = r#"{"enabled":true,"bindings":[
+            {"action":"plug_out_all_virtual_displays","mods":["ctrl"],"key":"m"},
+            {"action":"toggle_mute","mods":["ctrl"],"key":"n"}
+        ]}"#;
+        reload_from_raw(raw, "windows", false);
+        let active = current();
+        assert_eq!(active.bindings.len(), 1);
+        assert_eq!(active.bindings[0].action, action_id::TOGGLE_MUTE);
     }
 
     #[test]

@@ -36,9 +36,7 @@ const ADDED_DISPLAY: &str = "added_display";
 const STATE_CHECK_LOG_INTERVAL: Duration = Duration::from_secs(60);
 
 fn check_active_displays(displays: impl Iterator<Item = DISPLAY_DEVICEW>) -> ResultType<()> {
-    let device_string: Vec<u16> = virtual_display_manager::get_cur_device_string()
-        .encode_utf16()
-        .collect();
+    let device_string = virtual_display_manager::get_cur_device_string();
     let mut has_virtual_display = false;
     for display in displays {
         // Inactive outputs are not part of the desktop. Mirror drivers expose
@@ -48,7 +46,10 @@ fn check_active_displays(displays: impl Iterator<Item = DISPLAY_DEVICEW>) -> Res
         {
             continue;
         }
-        if !display.DeviceString.starts_with(&device_string) {
+        if !virtual_display_manager::matches_display_description(
+            &display.DeviceString,
+            device_string,
+        ) {
             bail!("Physical display is still active.");
         }
         has_virtual_display = true;
@@ -349,11 +350,9 @@ impl PrivacyModeImpl {
             };
 
             let ds = virtual_display_manager::get_cur_device_string();
-            if let Ok(s) = String::from_utf16(&dd.DeviceString) {
-                if s.len() >= ds.len() && &s[..ds.len()] == ds {
-                    self.virtual_displays.push(display);
-                    continue;
-                }
+            if virtual_display_manager::matches_display_description(&dd.DeviceString, ds) {
+                self.virtual_displays.push(display);
+                continue;
             }
             self.displays.push(display);
         }

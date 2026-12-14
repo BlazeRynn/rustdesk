@@ -5,6 +5,7 @@ use hbb_common::{bail, ResultType};
 //  https://github.com/rustdesk-org/RustDeskIddDriver/blob/b370aad3f50028b039aad211df60c8051c4a64d6/RustDeskIddDriver/RustDeskIddDriver.inf#LL73C1-L73C40
 pub const RUSTDESK_IDD_DEVICE_STRING: &'static str = "RustDeskIddDriver Device\0";
 pub const AMYUNI_IDD_DEVICE_STRING: &'static str = "USB Mobile Monitor Virtual Display\0";
+const BRANDED_DEVICE_STRING: &str = "RustDesk Virtual Display\0";
 
 const IDD_IMPL: &str = IDD_IMPL_AMYUNI;
 const IDD_IMPL_RUSTDESK: &str = "rustdesk_idd";
@@ -13,6 +14,47 @@ const IDD_PLUG_OUT_ALL_INDEX: i32 = -1;
 
 pub fn is_amyuni_idd() -> bool {
     IDD_IMPL == IDD_IMPL_AMYUNI
+}
+
+enum DisplayLifetime {
+    Session,
+    Persistent,
+}
+
+#[cfg(test)]
+mod display_lifetime_tests {
+    use super::*;
+
+    #[test]
+    fn both_driver_names_identify_the_same_display_but_not_another_adapter() {
+        for (name, expected) in [
+            (BRANDED_DEVICE_STRING, true),
+            (AMYUNI_IDD_DEVICE_STRING, true),
+            ("GameViewer Virtual Display Adapter\0", false),
+            ("RustDesk Virtual Display 2\0", false),
+        ] {
+            let raw = name.encode_utf16().collect::<Vec<_>>();
+            assert_eq!(
+                matches_display_description(&raw, AMYUNI_IDD_DEVICE_STRING),
+                expected
+            );
+        }
+    }
+}
+
+pub(crate) fn has_attached_monitor(name: &str) -> bool {
+    windows::has_attached_monitor(name)
+}
+
+pub(crate) fn matches_display_description(description: &[u16], expected: &str) -> bool {
+    let matches = |value: &str| {
+        description
+            .iter()
+            .copied()
+            .take(value.encode_utf16().count())
+            .eq(value.encode_utf16())
+    };
+    matches(expected) || (expected == AMYUNI_IDD_DEVICE_STRING && matches(BRANDED_DEVICE_STRING))
 }
 
 pub fn get_cur_device_string() -> &'static str {
@@ -67,15 +109,6 @@ pub fn get_platform_additions() -> serde_json::Map<String, serde_json::Value> {
         _ => {}
     }
     map
-}
-
-#[inline]
-pub fn plug_in_monitor(idx: u32, modes: Vec<virtual_display::MonitorMode>) -> ResultType<()> {
-    match IDD_IMPL {
-        IDD_IMPL_RUSTDESK => rustdesk_idd::plug_in_index_modes(idx, modes),
-        IDD_IMPL_AMYUNI => amyuni_idd::plug_in_monitor(),
-        _ => bail!("Unsupported virtual display implementation."),
-    }
 }
 
 pub fn plug_out_monitor(index: i32, force_all: bool, force_one: bool) -> ResultType<()> {
@@ -255,34 +288,6 @@ pub mod rustdesk_idd {
             .collect()
     }
 
-    pub fn plug_in_index_modes(
-        idx: u32,
-        mut modes: Vec<virtual_display::MonitorMode>,
-    ) -> ResultType<()> {
-        let mut manager = VIRTUAL_DISPLAY_MANAGER.lock().unwrap();
-        manager.prepare_driver()?;
-        if !manager.peer_index_name.contains_key(&idx) {
-            let device_names = get_device_names().into_iter().collect();
-            if modes.is_empty() {
-                modes.push(virtual_display::MonitorMode {
-                    width: 1920,
-                    height: 1080,
-                    sync: 60,
-                });
-            }
-            match VirtualDisplayManager::plug_in_monitor(idx, modes.as_slice()) {
-                Ok(_) => {
-                    let device_name = get_new_device_name(&device_names);
-                    manager.peer_index_name.insert(idx, device_name);
-                }
-                Err(e) => {
-                    log::error!("Plug in monitor failed {}", e);
-                }
-            }
-        }
-        Ok(())
-    }
-
     pub fn reset_all() -> ResultType<()> {
         if super::is_virtual_display_supported() {
             return Ok(());
@@ -383,7 +388,7 @@ pub mod rustdesk_idd {
 }
 
 pub mod amyuni_idd {
-    use super::windows;
+    use super::{windows, DisplayLifetime};
     use crate::platform::{reg_display_settings, win_device};
     use hbb_common::{bail, lazy_static, log, tokio::time::Instant, ResultType};
     use std::{
@@ -419,16 +424,28 @@ pub mod amyuni_idd {
 
     lazy_static::lazy_static! {
         static ref LOCK: Arc<Mutex<()>> = Default::default();
-        static ref LAST_PLUG_IN_HEADLESS_TIME: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
     }
     const VIRTUAL_DISPLAY_MAX_COUNT: usize = 4;
-    // The count of virtual displays plugged in.
-    // This count is not accurate, because:
-    // 1. The virtual display driver may also be controlled by other processes.
-    // 2. RustDesk may crash and restart, but the virtual displays are kept.
-    //
-    // to-do: Maybe a better way is to add an option asking the user if plug out all virtual displays on disconnect.
-    static VIRTUAL_DISPLAY_COUNT: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
+    // The automatic headless display belongs to the host, never to a session.
+    static SESSION_DISPLAY_COUNT: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
+
+    pub(super) fn session_display_count() -> usize {
+        SESSION_DISPLAY_COUNT.load(atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn set_display_name() {
+        if let Err(err) = win_device::set_display_friendly_name(
+            HARDWARE_ID,
+            super::AMYUNI_IDD_DEVICE_STRING,
+            super::BRANDED_DEVICE_STRING.trim_end_matches('\0'),
+        ) {
+            hbb_common::throttled_log!(
+                Duration::from_secs(60),
+                warn,
+                "Could not set display name: {err}"
+            );
+        }
+    }
 
     fn get_deviceinstaller64_work_dir() -> ResultType<Option<Vec<u8>>> {
         let cur_exe = std::env::current_exe()?;
@@ -532,13 +549,18 @@ pub mod amyuni_idd {
         let _ =
             unsafe { win_device::install_driver(&inf_path, HARDWARE_ID, &mut reboot_required)? };
         *is_async = false;
+        set_display_name();
         Ok(true)
     }
 
     pub fn reset_all() -> ResultType<()> {
-        let _ = crate::privacy_mode::turn_off_privacy(0, None);
-        let _ = plug_out_monitor(super::IDD_PLUG_OUT_ALL_INDEX, true, false);
-        *LAST_PLUG_IN_HEADLESS_TIME.lock().unwrap() = None;
+        // Even an idle virtual privacy backend can unplug all monitors on restore.
+        if crate::privacy_mode::is_in_privacy_mode() {
+            let _ = crate::privacy_mode::turn_off_privacy(0, None);
+        }
+        if session_display_count() > 0 {
+            plug_out_monitor(super::IDD_PLUG_OUT_ALL_INDEX, true, false)?;
+        }
         Ok(())
     }
 
@@ -562,17 +584,12 @@ pub mod amyuni_idd {
                 std::thread::sleep(Duration::from_millis(30));
             }
         }
-        // No need to consider concurrency here.
-        if add {
-            // If the monitor is plugged in, increase the count.
-            // Though there's already a check of `VIRTUAL_DISPLAY_MAX_COUNT`, it's still better to check here for double ensure.
-            if VIRTUAL_DISPLAY_COUNT.load(atomic::Ordering::SeqCst) < VIRTUAL_DISPLAY_MAX_COUNT {
-                VIRTUAL_DISPLAY_COUNT.fetch_add(1, atomic::Ordering::SeqCst);
-            }
-        } else {
-            if VIRTUAL_DISPLAY_COUNT.load(atomic::Ordering::SeqCst) > 0 {
-                VIRTUAL_DISPLAY_COUNT.fetch_sub(1, atomic::Ordering::SeqCst);
-            }
+        if !add {
+            let _ = SESSION_DISPLAY_COUNT.fetch_update(
+                atomic::Ordering::SeqCst,
+                atomic::Ordering::SeqCst,
+                |count| count.checked_sub(1),
+            );
         }
         Ok(())
     }
@@ -580,7 +597,7 @@ pub mod amyuni_idd {
     // `std::thread::sleep()` with a timeout is acceptable here.
     // Because user can wait for a while to plug in a monitor.
     fn plug_in_monitor_(
-        add: bool,
+        lifetime: DisplayLifetime,
         is_driver_async_installed: bool,
         wait_timeout: Option<Duration>,
     ) -> ResultType<()> {
@@ -588,8 +605,18 @@ pub mod amyuni_idd {
         let now = Instant::now();
         let reg_connectivity_old = reg_display_settings::read_reg_connectivity();
         loop {
-            match plug_monitor_(add, wait_timeout) {
+            match plug_monitor_(true, wait_timeout) {
                 Ok(_) => {
+                    if matches!(lifetime, DisplayLifetime::Session) {
+                        let _ = SESSION_DISPLAY_COUNT.fetch_update(
+                            atomic::Ordering::SeqCst,
+                            atomic::Ordering::SeqCst,
+                            |count| (count < VIRTUAL_DISPLAY_MAX_COUNT).then_some(count + 1),
+                        );
+                    }
+                    if is_driver_async_installed {
+                        set_display_name();
+                    }
                     break;
                 }
                 Err(e) => {
@@ -638,22 +665,16 @@ pub mod amyuni_idd {
     }
 
     pub fn plug_in_headless() -> ResultType<()> {
-        let mut tm = LAST_PLUG_IN_HEADLESS_TIME.lock().unwrap();
-        if let Some(tm) = &mut *tm {
-            if tm.elapsed() < Duration::from_secs(3) {
-                bail!("Plugging in too frequently.");
-            }
-        }
-        *tm = Some(Instant::now());
-        drop(tm);
-
         let mut is_async = false;
-        if let Err(e) = check_install_driver(&mut is_async) {
-            log::error!("Failed to install driver: {}", e);
-            bail!("Failed to install driver.");
+        check_install_driver(&mut is_async)?;
+        if get_monitor_count() > 0 {
+            return Ok(());
         }
-
-        plug_in_monitor_(true, is_async, Some(Duration::from_millis(3_000)))
+        plug_in_monitor_(
+            DisplayLifetime::Persistent,
+            is_async,
+            Some(Duration::from_secs(3)),
+        )
     }
 
     pub fn plug_in_monitor() -> ResultType<()> {
@@ -667,7 +688,7 @@ pub mod amyuni_idd {
             bail!("There are already {VIRTUAL_DISPLAY_MAX_COUNT} monitors plugged in.");
         }
 
-        plug_in_monitor_(true, is_async, None)
+        plug_in_monitor_(DisplayLifetime::Session, is_async, None)
     }
 
     fn privacy_initialization_capturer(reason: &str) -> ResultType<scrap::Capturer> {
@@ -806,7 +827,7 @@ pub mod amyuni_idd {
         }
         // Keep single-monitor safety checks here because plug_out_monitor
         // discards driver errors in its bulk-removal loop.
-        if VIRTUAL_DISPLAY_COUNT.load(atomic::Ordering::Relaxed) == 0 {
+        if session_display_count() == 0 {
             bail!("The virtual display is managed by other processes.");
         }
         match windows::get_device_names(None).len() {
@@ -842,7 +863,11 @@ pub mod amyuni_idd {
         if get_monitor_count() == VIRTUAL_DISPLAY_MAX_COUNT {
             bail!("There are already {VIRTUAL_DISPLAY_MAX_COUNT} monitors plugged in.");
         }
-        plug_in_monitor_(true, is_async, Some(PRIVACY_MONITOR_TIMEOUT))?;
+        plug_in_monitor_(
+            DisplayLifetime::Session,
+            is_async,
+            Some(PRIVACY_MONITOR_TIMEOUT),
+        )?;
         // Complete observation even if cancelled, so a retry can reuse the result.
         if let Err(error) = finish_privacy_initialization() {
             let cleanup = cleanup_prepared_monitor();
@@ -887,7 +912,7 @@ pub mod amyuni_idd {
         // 4. RustDesk plug out all virtual displays in this call. (RustDesk disconnect)
         //
         // This is not a normal scenario, RustDesk will plug out virtual display unexpectedly.
-        let mut plug_in_count = VIRTUAL_DISPLAY_COUNT.load(atomic::Ordering::Relaxed);
+        let mut plug_in_count = session_display_count();
         let amyuni_count = get_monitor_count();
         if !plug_out_all {
             if plug_in_count == 0 && amyuni_count > 0 {
@@ -1066,6 +1091,21 @@ mod windows {
         }
     }
 
+    pub(super) fn has_attached_monitor(name: &str) -> bool {
+        let name: Vec<_> = name.encode_utf16().chain(Some(0)).collect();
+        let mut monitor: DISPLAY_DEVICEW = unsafe { std::mem::zeroed() };
+        monitor.cb = std::mem::size_of::<DISPLAY_DEVICEW>() as _;
+        for index in 0.. {
+            if unsafe { EnumDisplayDevicesW(name.as_ptr(), index, &mut monitor, 0) } == FALSE {
+                return false;
+            }
+            if monitor.StateFlags & DISPLAY_DEVICE_ACTIVE != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
     pub(super) fn get_device_names(device_string: Option<&str>) -> Vec<String> {
         let mut device_names = Vec::new();
         let mut dd: DISPLAY_DEVICEW = unsafe { std::mem::zeroed() };
@@ -1102,12 +1142,9 @@ mod windows {
                 continue;
             }
 
-            if let (Ok(device_name), Ok(ds)) = (
-                String::from_utf16(&dd.DeviceName),
-                String::from_utf16(&dd.DeviceString),
-            ) {
+            if let Ok(device_name) = String::from_utf16(&dd.DeviceName) {
                 if let Some(s) = device_string {
-                    if ds.len() >= s.len() && &ds[..s.len()] == s {
+                    if super::matches_display_description(&dd.DeviceString, s) {
                         device_names.push(device_name);
                     }
                 } else {

@@ -942,7 +942,7 @@ pub async fn update_get_sync_displays_on_login() -> ResultType<(Vec<DisplayInfo>
     #[cfg(not(windows))]
     let displays = display_service::try_get_displays();
     #[cfg(windows)]
-    let displays = display_service::try_get_displays_add_amyuni_headless();
+    let displays = displays_for_login().await;
     let displays = displays?;
     let primary_display_idx = get_primary_2(&displays);
     let sync_displays = update_sync_displays(&displays);
@@ -966,28 +966,39 @@ pub fn get_primary_2(all: &Vec<Display>) -> usize {
     all.iter().position(|d| d.is_primary()).unwrap_or(0)
 }
 
-#[inline]
 #[cfg(windows)]
-fn no_displays(displays: &Vec<Display>) -> bool {
-    let display_len = displays.len();
-    if display_len == 0 {
-        true
-    } else if display_len == 1 {
-        let display = &displays[0];
-        if display.width() > DUMMY_DISPLAY_SIDE_MAX_SIZE
-            || display.height() > DUMMY_DISPLAY_SIDE_MAX_SIZE
-        {
-            return false;
-        }
-        let any_real = crate::platform::resolutions(&display.name())
-            .iter()
-            .any(|r| {
-                (r.height as usize) > DUMMY_DISPLAY_SIDE_MAX_SIZE
-                    || (r.width as usize) > DUMMY_DISPLAY_SIDE_MAX_SIZE
-            });
-        !any_real
-    } else {
-        false
+fn no_displays(displays: &[Display]) -> bool {
+    match displays {
+        [] => true,
+        [display] => placeholder_display(display.width(), display.height(), || {
+            let name = display.name();
+            virtual_display_manager::has_attached_monitor(&name)
+                || crate::platform::resolutions(&name).iter().any(|r| {
+                    r.height as usize > DUMMY_DISPLAY_SIDE_MAX_SIZE
+                        || r.width as usize > DUMMY_DISPLAY_SIDE_MAX_SIZE
+                })
+        }),
+        _ => false,
+    }
+}
+
+#[cfg(windows)]
+fn placeholder_display(width: usize, height: usize, monitor_present: impl FnOnce() -> bool) -> bool {
+    width <= DUMMY_DISPLAY_SIDE_MAX_SIZE
+        && height <= DUMMY_DISPLAY_SIDE_MAX_SIZE
+        && !monitor_present()
+}
+
+#[cfg(all(test, windows))]
+mod headless_tests {
+    use super::{no_displays, placeholder_display};
+
+    #[test]
+    fn use_attached_screens_even_at_the_headless_fallback_resolution() {
+        assert!(no_displays(&[]));
+        assert!(placeholder_display(1024, 768, || false));
+        assert!(!placeholder_display(1024, 768, || true));
+        assert!(!placeholder_display(1920, 1080, || false));
     }
 }
 
@@ -997,65 +1008,106 @@ pub fn try_get_displays() -> ResultType<Vec<Display>> {
     Ok(Display::all()?)
 }
 
-#[inline]
+#[cfg(windows)]
+pub(crate) fn prepare_service_display() {
+    if !virtual_display_manager::is_amyuni_idd()
+        || !crate::platform::is_root()
+        || hbb_common::config::is_outgoing_only()
+        || Config::get_bool_option("stop-service")
+        || !crate::platform::is_installed()
+        || !virtual_display_manager::is_virtual_display_supported()
+    {
+        return;
+    }
+
+    if let Err(err) = std::thread::Builder::new()
+        .name("headless-display".into())
+        .spawn(|| {
+            // Let Windows finish attaching the console and its startup displays.
+            std::thread::sleep(Duration::from_secs(3));
+            if Config::get_bool_option("stop-service")
+                || crate::platform::is_physical_console_session() != Some(true)
+            {
+                return;
+            }
+            if let Err(err) = ensure_headless_display() {
+                log::warn!("Could not prepare the service display: {err:#}");
+            }
+            if virtual_display_manager::amyuni_idd::get_monitor_count() > 0 {
+                virtual_display_manager::amyuni_idd::set_display_name();
+            }
+        })
+    {
+        log::warn!("Could not start display preparation: {err}");
+    }
+}
+
+#[cfg(windows)]
+fn ensure_headless_display() -> ResultType<()> {
+    use std::time::Instant;
+    // Startup and login can overlap. Always enumerate again inside the same
+    // critical section before issuing the non-idempotent driver command.
+    static LAST_REQUEST: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut last = LAST_REQUEST.lock().unwrap();
+    if !no_displays(&Display::all()?) {
+        return Ok(());
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    if !no_displays(&Display::all()?)
+        || crate::platform::is_physical_console_session() != Some(true)
+        || Config::get_bool_option("stop-service")
+        || crate::privacy_mode::is_in_privacy_mode()
+        || virtual_display_manager::amyuni_idd::get_monitor_count() > 0
+    {
+        return Ok(());
+    }
+    if last.is_some_and(|time| time.elapsed() < Duration::from_secs(3)) {
+        bail!("Waiting for the previous virtual display request");
+    }
+    *last = Some(Instant::now());
+    virtual_display_manager::plug_in_headless()?;
+    if no_displays(&Display::all()?) {
+        bail!("Virtual display has not become available");
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+async fn displays_for_login() -> ResultType<Vec<Display>> {
+    if !virtual_display_manager::is_amyuni_idd() {
+        return try_get_displays();
+    }
+    {
+        let displays = Display::all()?;
+        if !no_displays(&displays)
+            || !crate::platform::is_installed()
+            || !virtual_display_manager::is_virtual_display_supported()
+        {
+            return Ok(displays);
+        }
+    }
+    if let Err(err) = tokio::task::spawn_blocking(ensure_headless_display).await? {
+        hbb_common::throttled_log!(
+            Duration::from_secs(30),
+            warn,
+            "Could not prepare a headless display on login: {err:#}"
+        );
+    }
+    Ok(Display::all()?)
+}
+
 #[cfg(windows)]
 pub fn try_get_displays() -> ResultType<Vec<Display>> {
-    try_get_displays_(false)
-}
-
-// We can't get full control of the virtual display if we use amyuni idd.
-// If we add a virtual display, we cannot remove it automatically.
-// So when using amyuni idd, we only add a virtual display for headless if it is required.
-// eg. when the client is connecting.
-#[inline]
-#[cfg(windows)]
-pub fn try_get_displays_add_amyuni_headless() -> ResultType<Vec<Display>> {
-    try_get_displays_(true)
-}
-
-#[inline]
-#[cfg(windows)]
-pub fn try_get_displays_(add_amyuni_headless: bool) -> ResultType<Vec<Display>> {
-    let mut displays = Display::all()?;
-
-    // Do not add virtual display if the platform is not installed or the virtual display is not supported.
-    if !crate::platform::is_installed() || !virtual_display_manager::is_virtual_display_supported()
+    let displays = Display::all()?;
+    if !virtual_display_manager::is_amyuni_idd()
+        && crate::platform::is_installed()
+        && virtual_display_manager::is_virtual_display_supported()
+        && no_displays(&displays)
     {
-        return Ok(displays);
-    }
-
-    // Enable headless virtual display when
-    // 1. `amyuni` idd is not used.
-    // 2. `amyuni` idd is used and `add_amyuni_headless` is true.
-    if virtual_display_manager::is_amyuni_idd() && !add_amyuni_headless {
-        return Ok(displays);
-    }
-
-    // The following code causes a bug.
-    // The virtual display cannot be added when there's no session(eg. when exiting from RDP).
-    // Because `crate::platform::desktop_changed()` always returns true at that time.
-    //
-    // The code only solves a rare case:
-    // 1. The control side is connecting.
-    // 2. The windows session is switching, no displays are detected, but they're there.
-    // Then the controlled side plugs in a virtual display for "headless".
-    //
-    // No need to do the following check. But the code is kept here for marking the issue.
-    // If there're someones reporting the issue, we may add a better check by waiting for a while. (switching session).
-    // But I don't think it's good to add the timeout check without any issue.
-    //
-    // If is switching session, no displays may be detected.
-    // if displays.is_empty() && crate::platform::desktop_changed() {
-    //     return Ok(displays);
-    // }
-
-    let no_displays_v = no_displays(&displays);
-    if no_displays_v {
-        log::debug!("no displays, create virtual display");
-        if let Err(e) = virtual_display_manager::plug_in_headless() {
-            log::error!("plug in headless failed {}", e);
+        if let Err(err) = virtual_display_manager::plug_in_headless() {
+            log::error!("plug in headless failed {}", err);
         } else {
-            displays = Display::all()?;
+            return Ok(Display::all()?);
         }
     }
     Ok(displays)

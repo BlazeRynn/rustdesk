@@ -4065,12 +4065,6 @@ impl Connection<'_> {
             // Check failure state
             let failure_scope = FailureScope::TerminalOsLogin;
             let (failure, res) = self.check_failure_with_scope(0, failure_scope).await;
-                    #[cfg(windows)]
-                    Some(misc::Union::ToggleVirtualDisplay(t)) => {
-                        if !self.view_camera {
-                            self.toggle_virtual_display(t).await;
-                        }
-                    }
             if !res {
                 log::warn!(
                     "OS credential login blocked by failure policy: ip={} conn_id={} scope={:?}",
@@ -4947,48 +4941,6 @@ impl Connection<'_> {
                         };
                         msg_out.set_message_box(res);
                         self.send(msg_out).await;
-    #[cfg(windows)]
-    async fn toggle_virtual_display(&mut self, t: ToggleVirtualDisplay) {
-        let make_msg = |text: String| {
-            let mut msg_out = Message::new();
-            let res = MessageBox {
-                msgtype: "nook-nocancel-hasclose".to_owned(),
-                title: "Virtual display".to_owned(),
-                text,
-                link: "".to_owned(),
-                ..Default::default()
-            };
-            msg_out.set_message_box(res);
-            msg_out
-        };
-
-        if t.on {
-            if !virtual_display_manager::is_virtual_display_supported() {
-                self.send(make_msg("idd_not_support_under_win10_2004_tip".to_string()))
-                    .await;
-            } else {
-                if let Err(e) = virtual_display_manager::plug_in_monitor(t.display as _, Vec::new())
-                {
-                    log::error!("Failed to plug in virtual display: {}", e);
-                    self.send(make_msg(format!(
-                        "Failed to plug in virtual display: {}",
-                        e
-                    )))
-                    .await;
-                }
-            }
-        } else {
-            if let Err(e) = virtual_display_manager::plug_out_monitor(t.display, false, true) {
-                log::error!("Failed to plug out virtual display {}: {}", t.display, e);
-                self.send(make_msg(format!(
-                    "Failed to plug out virtual displays: {}",
-                    e
-                )))
-                .await;
-            }
-        }
-    }
-
                     }
                 } else {
                     if not_support_msg.is_empty() {
@@ -6354,7 +6306,6 @@ async fn start_ipc(
         for _ in 0..20 {
             sleep(0.3).await;
             if let Ok(s) = crate::ipc::connect(1000, "_cm").await {
-            | Some(misc::Union::ToggleVirtualDisplay(_))
                 stream = Some(s);
                 break;
             }
@@ -6475,7 +6426,6 @@ struct FileRemoveLogControl {
     removed_dirs: Vec<FileRemoveDir>,
 }
 
-            Some(misc::Union::ToggleVirtualDisplay(_)) => "misc.toggle_virtual_display",
 impl FileRemoveLogControl {
     fn new(conn_id: i32) -> Self {
         FileRemoveLogControl {
@@ -7112,6 +7062,14 @@ fn ip_whitelist_entries(option: &str) -> Vec<String> {
 mod test {
     #[allow(unused)]
     use super::*;
+
+    #[test]
+    fn retired_display_commands_do_not_select_a_remote_action() {
+        // Misc field 32 used to add or remove a virtual display.
+        for packet in [&[0x82, 0x02, 0x02, 0x10, 0x01][..], &[0x82, 0x02, 0x00]] {
+            assert!(Misc::parse_from_bytes(packet).unwrap().union.is_none());
+        }
+    }
 
     // The registry is process-global and the harness runs tests in parallel threads, so every
     // test that admits connections holds this first; a poisoned lock is still a lock.
@@ -7790,11 +7748,3 @@ mod test {
         assert!(!replaced_by(&conn(3, remote, key(7, "other")), 2, &mine));
     }
 }
-                    (
-                        misc_msg(|m| m.set_toggle_virtual_display(ToggleVirtualDisplay::new())),
-                        Some("misc.toggle_virtual_display"),
-                    ),
-                    ),
-                    (
-                        misc_msg(|m| m.set_toggle_virtual_display(ToggleVirtualDisplay::new())),
-                        None,

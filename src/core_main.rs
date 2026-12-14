@@ -406,7 +406,10 @@ pub fn core_main() -> Option<CoreMainAction> {
                 hbb_common::allow_err!(crate::run_me(vec!["--tray"]));
             }
             #[cfg(windows)]
-            crate::privacy_mode::restore_reg_connectivity(true, false);
+            {
+                crate::privacy_mode::restore_reg_connectivity(true, false);
+                crate::server::display_service::prepare_service_display();
+            }
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             {
                 crate::start_server(true, false);

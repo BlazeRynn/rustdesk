@@ -220,6 +220,76 @@ unsafe fn is_same_hardware_id(
     Ok(cur_hardware_id == hardware_id)
 }
 
+pub(crate) fn set_display_friendly_name(
+    hardware_id: &str,
+    original: &str,
+    name: &str,
+) -> Result<(), DeviceError> {
+    use winapi::shared::devguid::GUID_DEVCLASS_DISPLAY;
+
+    let devices = DeviceInfo::setup_di_get_class_devs_ex_w(&GUID_DEVCLASS_DISPLAY, DIGCF_PRESENT)?;
+    let mut device: SP_DEVINFO_DATA = unsafe { std::mem::zeroed() };
+    device.cbSize = std::mem::size_of::<SP_DEVINFO_DATA>() as _;
+    for index in 0.. {
+        if unsafe { SetupDiEnumDeviceInfo(*devices, index, &mut device) } == FALSE {
+            return Err(DeviceError::new_api_last_err("SetupDiEnumDeviceInfo"));
+        }
+        match unsafe { is_same_hardware_id(&devices, &mut device, hardware_id) } {
+            Ok(true) => {}
+            Ok(false) => continue,
+            // Long PCI hardware ID lists cannot match this single root ID.
+            Err(DeviceError::WinApiLastErr(_, e))
+                if e.raw_os_error() == Some(ERROR_INSUFFICIENT_BUFFER as _) =>
+            {
+                continue
+            }
+            Err(e) => return Err(e),
+        }
+        let mut current = [0u16; 256];
+        let found = unsafe {
+            SetupDiGetDeviceRegistryPropertyW(
+                *devices,
+                &mut device,
+                SPDRP_FRIENDLYNAME,
+                null_mut(),
+                current.as_mut_ptr() as _,
+                std::mem::size_of_val(&current) as _,
+                null_mut(),
+            )
+        };
+        if found == FALSE {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(winapi::shared::winerror::ERROR_INVALID_DATA as _) {
+                return Err(DeviceError::WinApiLastErr(
+                    "Read display friendly name".into(),
+                    err,
+                ));
+            }
+        }
+        // Leave administrator-defined names and already branded devices alone.
+        let current = String::from_utf16_lossy(&current);
+        let current = current.trim_end_matches('\0');
+        if !current.is_empty() && current != original.trim_end_matches('\0') {
+            return Ok(());
+        }
+        let value: Vec<_> = name.encode_utf16().chain(Some(0)).collect();
+        if unsafe {
+            SetupDiSetDeviceRegistryPropertyW(
+                *devices,
+                &mut device,
+                SPDRP_FRIENDLYNAME,
+                value.as_ptr() as _,
+                std::mem::size_of_val(value.as_slice()) as _,
+            )
+        } == FALSE
+        {
+            return Err(DeviceError::new_api_last_err("Set display friendly name"));
+        }
+        break;
+    }
+    Ok(())
+}
+
 pub unsafe fn uninstall_driver(
     hardware_id: &str,
     reboot_required: &mut bool,
