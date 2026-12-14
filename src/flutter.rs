@@ -11,7 +11,7 @@ use hbb_common::dlopen::{
 };
 use hbb_common::{
     anyhow::anyhow, bail, config::LocalConfig, get_version_number, log,
-    rendezvous_proto::ConnType, ResultType,
+    direct_proto::ConnType, ResultType,
 };
 use base::{config::keys, message_proto::*};
 use serde::Serialize;
@@ -1316,9 +1316,7 @@ pub fn session_add(
     is_rdp: bool,
     is_terminal: bool,
     switch_uuid: &str,
-    force_relay: bool,
     password: String,
-    is_shared_password: bool,
     conn_token: Option<String>,
     login_method: &str,
 ) -> ResultType<FlutterSession> {
@@ -1349,17 +1347,8 @@ pub fn session_add(
 
     LocalConfig::set_remote_id(&id);
 
-    let mut preset_password = password.clone();
-    let shared_password = if is_shared_password {
-        // To achieve a flexible password application order, we don't treat shared password as a preset password.
-        preset_password = Default::default();
-        Some(password)
-    } else {
-        None
-    };
-
     let session: Session<FlutterHandler> = Session {
-        password: preset_password,
+        password,
         server_keyboard_enabled: Arc::new(RwLock::new(true)),
         server_file_transfer_enabled: Arc::new(RwLock::new(true)),
         server_clipboard_enabled: Arc::new(RwLock::new(true)),
@@ -1377,9 +1366,7 @@ pub fn session_add(
         id.to_owned(),
         conn_type,
         switch_uuid,
-        force_relay,
         get_adapter_luid(),
-        shared_password,
         conn_token,
         login_method,
     );
@@ -2006,6 +1993,19 @@ pub fn try_sync_peer_option(
     }
 }
 
+// sessions mod is used to avoid the big lock of sessions' map.
+pub mod sessions {
+
+    use super::*;
+
+    lazy_static::lazy_static! {
+        // peer -> peer session, peer session -> ui sessions
+        static ref SESSIONS: RwLock<HashMap<(String, ConnType), FlutterSession>> = Default::default();
+    }
+
+    #[inline]
+    pub fn get_session_count(peer_id: String, conn_type: ConnType) -> usize {
+        SESSIONS
 pub(super) fn session_update_virtual_display(session: &FlutterSession, index: i32, on: bool) {
     let virtual_display_key = "virtual-display";
     let displays = session.get_option(virtual_display_key.to_owned());
@@ -2054,19 +2054,6 @@ pub(super) fn session_update_virtual_display(session: &FlutterSession, index: i3
     }
 }
 
-// sessions mod is used to avoid the big lock of sessions' map.
-pub mod sessions {
-
-    use super::*;
-
-    lazy_static::lazy_static! {
-        // peer -> peer session, peer session -> ui sessions
-        static ref SESSIONS: RwLock<HashMap<(String, ConnType), FlutterSession>> = Default::default();
-    }
-
-    #[inline]
-    pub fn get_session_count(peer_id: String, conn_type: ConnType) -> usize {
-        SESSIONS
             .read()
             .unwrap()
             .get(&(peer_id, conn_type))
@@ -2408,7 +2395,7 @@ pub mod sessions {
             ] {
                 let session = FlutterSession::default();
                 let mut lc = session.lc.write().unwrap();
-                lc.initialize(id.into(), kind, None, false, None, None, None, "");
+                lc.initialize(id.into(), kind, None, None, None, "");
                 drop(lc);
                 let (tx, rx) = mpsc::unbounded_channel();
                 *session.sender.write().unwrap() = Some(tx);
@@ -2495,7 +2482,8 @@ pub(super) mod async_tasks {
         loop {
             match rx_onlines.recv() {
                 Ok(ids) => {
-                    crate::client::peer_online::query_online_states(ids, handle_query_onlines).await
+                let (online, offline) = crate::lan::direct::online(ids);
+                handle_query_onlines(online, offline);
                 }
                 _ => {
                     // unreachable!

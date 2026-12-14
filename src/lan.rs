@@ -4,10 +4,10 @@ use hbb_common::{
     allow_err,
     anyhow::bail,
     config::Config,
-    config::{self, RENDEZVOUS_PORT},
+    config::{self, DISCOVERY_PORT},
     log,
     protobuf::Message as _,
-    rendezvous_proto::*,
+    direct_proto::*,
     tokio::{
         self,
         sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender},
@@ -21,7 +21,11 @@ use std::{
     time::Instant,
 };
 
-type Message = RendezvousMessage;
+pub(crate) mod direct;
+#[cfg(not(target_os = "ios"))]
+pub(crate) mod listener;
+
+type Message = DiscoveryMessage;
 
 #[cfg(not(target_os = "ios"))]
 pub(super) fn start_listening() -> ResultType<()> {
@@ -32,9 +36,13 @@ pub(super) fn start_listening() -> ResultType<()> {
     loop {
         let mut buf = [0; 2048];
         if let Ok((len, addr)) = socket.recv_from(&mut buf) {
+            let port = direct::port();
+            if port == 0 {
+                continue;
+            }
             if let Ok(msg_in) = Message::parse_from_bytes(&buf[0..len]) {
                 match msg_in.union {
-                    Some(rendezvous_message::Union::PeerDiscovery(p)) => {
+                    Some(discovery_message::Union::PeerDiscovery(p)) => {
                         if p.cmd == "ping"
                             && config::option2bool(
                                 "enable-lan-discovery",
@@ -54,6 +62,7 @@ pub(super) fn start_listening() -> ResultType<()> {
                                 }
                                 let peer = PeerDiscovery {
                                     cmd: "pong".to_owned(),
+                                    misc: direct::advertise(port),
                                     mac: get_mac(&self_addr),
                                     id,
                                     hostname,
@@ -106,7 +115,7 @@ pub fn send_wol(id: String) {
 
 #[inline]
 fn get_broadcast_port() -> u16 {
-    (RENDEZVOUS_PORT + 3) as _
+    DISCOVERY_PORT
 }
 
 fn get_mac(_ip: &IpAddr) -> String {
@@ -192,17 +201,8 @@ fn send_query() -> ResultType<Vec<UdpSocket>> {
     }
 
     let mut msg_out = Message::new();
-    // We may not be able to get the mac address on mobile platforms.
-    // So we need to use the id to avoid discovering ourselves.
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    let id = crate::ui_interface::get_id();
-    // `crate::ui_interface::get_id()` will cause error:
-    // `get_id()` uses async code with `current_thread`, which is not allowed in this context.
-    //
-    // No need to get id for desktop platforms.
-    // We can use the mac address to identify the device.
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let id = "".to_owned();
+    // Ignore our own query even when the interface has no MAC address.
+    let id = Config::get_id();
     let peer = PeerDiscovery {
         cmd: "ping".to_owned(),
         id,
@@ -223,7 +223,7 @@ fn wait_response(
     timeout: Option<std::time::Duration>,
     tx: UnboundedSender<config::DiscoveryPeer>,
 ) -> ResultType<()> {
-    let mut last_recv_time = Instant::now();
+    let started = Instant::now();
 
     let local_addr = socket.local_addr();
     let try_get_ip_by_peer = match local_addr.as_ref() {
@@ -238,16 +238,11 @@ fn wait_response(
         if let Ok((len, addr)) = socket.recv_from(&mut buf) {
             if let Ok(msg_in) = Message::parse_from_bytes(&buf[0..len]) {
                 match msg_in.union {
-                    Some(rendezvous_message::Union::PeerDiscovery(p)) => {
-                        last_recv_time = Instant::now();
+                    Some(discovery_message::Union::PeerDiscovery(p)) => {
                         if p.cmd == "pong" {
-                            if !crate::common::is_valid_untrusted_peer_id(&p.id) {
-                                log::warn!(
-                                    "Ignoring LAN discovery response from {} with invalid peer id",
-                                    addr
-                                );
+                            let Some(id) = direct::discovered(addr.ip(), &p.misc) else {
                                 continue;
-                            }
+                            };
 
                             let local_mac = if try_get_ip_by_peer {
                                 if let Some(self_addr) = get_ipaddr_by_peer(&addr) {
@@ -272,7 +267,7 @@ fn wait_response(
 
                             if local_mac.is_empty() && p.mac.is_empty() || local_mac != p.mac {
                                 allow_err!(tx.send(config::DiscoveryPeer {
-                                    id: p.id.clone(),
+                                    id,
                                     ip_mac: HashMap::from([
                                         (addr.ip().to_string(), p.mac.clone(),)
                                     ]),
@@ -288,7 +283,7 @@ fn wait_response(
                 }
             }
         }
-        if last_recv_time.elapsed().as_millis() > 3_000 {
+        if started.elapsed().as_millis() > 3_000 {
             break;
         }
     }

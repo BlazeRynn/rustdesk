@@ -1,5 +1,5 @@
 use super::*;
-use hbb_common::tcp::FramedStream;
+use hbb_common::protobuf::Message as _;
 
 #[tokio::test]
 async fn existing_legacy_consent_is_preserved_across_upgrades() {
@@ -100,8 +100,8 @@ async fn another_connection_cannot_supply_this_streams_token(
     let addr = listener.local_addr().unwrap();
     let socket = tokio::net::TcpStream::connect(addr).await.unwrap();
     let (remote, _) = listener.accept().await.unwrap();
-    let mut peer = Stream::Tcp(FramedStream::from(socket, addr));
-    let mut remote = Stream::Tcp(FramedStream::from(remote, addr));
+    let mut peer = Stream::from(socket, addr);
+    let mut remote = Stream::from(remote, addr);
     let login = Arc::new(RwLock::new(LoginConfigHandler::default()));
     let mut old_connection = crate::trusted_devices::client::Session::new(
         &login.read().unwrap(),

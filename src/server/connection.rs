@@ -94,16 +94,9 @@ const LOGIN_GRACE: Duration = Duration::from_secs(180);
 const MAX_UNAUTHORIZED_CONNS: usize = 64;
 /// Of those, how many one address may hold at once: a quarter of the room. A fairness cap
 /// against the cheapest flood, one host with one address, not a security boundary: any pool
-/// of addresses passes it, and the bound above is what holds. Meaningful only while the
-/// address is the controller's own, which punch and relay messages carry today.
+/// of addresses passes it, and the bound above is what holds.
 const MAX_UNAUTHORIZED_CONNS_PER_ADDR: usize = 16;
-/// The largest message a connection may send before it authorizes. Until then a peer sends only
-/// a public key, a login request, a test delay and a close reason, none of which carries an
-/// unbounded field - a server hands the login request's avatar out as a URL, and only a custom
-/// client that inlines an image into the avatar option instead reaches this. Sized to the read
-/// buffer tungstenite allocates per WebSocket connection regardless, so there the cap costs
-/// nothing beyond a floor already paid; with MAX_UNAUTHORIZED_CONNS it holds them to 8 MiB in
-/// all, against the 1 GiB a single one could make us hold before.
+/// Limit memory held by unauthenticated connections to 8 MiB of frame payloads in total.
 pub const MAX_UNAUTHORIZED_MESSAGE: usize = 128 * 1024;
 
 /// A place among the unauthorized connections, taken before the identity handshake and given
@@ -229,16 +222,10 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn peer_close_timeout(
-    stream: &Stream,
-    is_kcp: bool,
     manual_disconnect: bool,
     authorized: bool,
 ) -> Option<Duration> {
-    // KCP uses a loopback TCP stream and can wait until the timeout when its endpoint stops.
-    if is_kcp || stream.is_webrtc() {
-        return Some(Duration::from_secs(1));
-    }
-    if manual_disconnect && matches!(stream, Stream::Tcp(_) | Stream::WebSocket(_)) {
+    if manual_disconnect {
         return Some(Duration::from_secs(if authorized { 10 } else { 1 }));
     }
     None
@@ -334,7 +321,7 @@ impl AuthConnType {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(i64)]
-enum ConnAuditPrimaryAuth {
+enum PrimaryAuth {
     None = 0,
     Click = 1,
     TemporaryPassword = 2,
@@ -342,24 +329,12 @@ enum ConnAuditPrimaryAuth {
     SwitchSides = 4,
 }
 
-impl ConnAuditPrimaryAuth {
-    fn as_i64(self) -> i64 {
-        self as i64
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(i64)]
-enum ConnAuditTwoFactor {
+enum SecondFactor {
     None = 0,
     Totp = 1,
     TrustedDevice = 2,
-}
-
-impl ConnAuditTwoFactor {
-    fn as_i64(self) -> i64 {
-        self as i64
-    }
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -441,9 +416,6 @@ pub struct Connection<'a> {
     tx_input: std_mpsc::Sender<MessageInput>,
     // handle input messages
     video_ack_required: bool,
-    server_audit_conn: String,
-    server_audit_file: String,
-    controlled_context: Option<ControlledContext>,
     lr: LoginRequest,
     // Authentication retries may update credentials, but not the requested session scope.
     // A digest, so no peer-controlled strings are retained.
@@ -477,11 +449,8 @@ pub struct Connection<'a> {
     multi_ui_session: bool,
     tx_from_authed: mpsc::UnboundedSender<ipc::Data>,
     printer_data: Vec<(Instant, String, Vec<u8>)>,
-    // For post requests that need to be sent sequentially.
-    // eg. post_conn_audit
-    tx_post_seq: mpsc::UnboundedSender<(String, Value)>,
-    conn_audit_primary_auth: ConnAuditPrimaryAuth,
-    conn_audit_two_factor: ConnAuditTwoFactor,
+    primary_auth: PrimaryAuth,
+    second_factor: SecondFactor,
     // Tracks read job IDs delegated to CM process.
     // When a read job is delegated to CM (via FS::ReadFile), the job id is added here.
     // Used to filter stale responses (FileBlockFromCM, FileReadDone, etc.) for
@@ -585,11 +554,7 @@ impl Connection<'_> {
         meta: super::ConnectionMeta,
         unauthorized: UnauthorizedID,
     ) -> (Option<Duration>, Option<UnauthorizedID>) {
-        let super::ConnectionMeta {
-            control_permissions,
-            controlled_context,
-            is_kcp,
-        } = meta;
+        let ConnectionMeta { control_permissions } = meta;
         // Android is not supported yet, so we always set control_permissions to None.
         #[cfg(target_os = "android")]
         let control_permissions = None;
@@ -610,12 +575,6 @@ impl Connection<'_> {
         let (tx_video, mut rx_video) = mpsc::unbounded_channel::<(Instant, Arc<Message>)>();
         let (tx_input, _rx_input) = std_mpsc::channel();
         let (tx_from_authed, mut rx_from_authed) = mpsc::unbounded_channel::<ipc::Data>();
-        let mut hbbs_rx = crate::hbbs_http::sync::signal_receiver();
-        let (tx_post_seq, rx_post_seq) = mpsc::unbounded_channel();
-        tokio::spawn(async move {
-            Self::post_seq_loop(rx_post_seq).await;
-        });
-
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let tx_cloned = tx.clone();
         let mut conn = Connection {
@@ -674,9 +633,6 @@ impl Connection<'_> {
             show_my_cursor: false,
             tx_input,
             video_ack_required: false,
-            server_audit_conn: "".to_owned(),
-            server_audit_file: "".to_owned(),
-            controlled_context,
             lr: Default::default(),
             login_scope: None,
             peer_argb: 0u32,
@@ -709,7 +665,6 @@ impl Connection<'_> {
             retina: Retina::default(),
             tx_from_authed,
             printer_data: Vec::new(),
-            tx_post_seq,
             cm_read_job_ids: HashSet::new(),
             terminal_service_id: "".to_owned(),
             terminal_persistent: false,
@@ -717,8 +672,8 @@ impl Connection<'_> {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             terminal_user_token: None,
             terminal_generic_service: None,
-            conn_audit_primary_auth: ConnAuditPrimaryAuth::None,
-            conn_audit_two_factor: ConnAuditTwoFactor::None,
+            primary_auth: PrimaryAuth::None,
+            second_factor: SecondFactor::None,
         };
         let addr = hbb_common::try_into_v4(addr);
         if !conn.on_open(addr).await {
@@ -811,7 +766,7 @@ impl Connection<'_> {
                 Some(data) = rx_from_cm.recv() => {
                     match data {
                         ipc::Data::Authorize => {
-                            conn.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::Click);
+                            conn.set_primary_auth(PrimaryAuth::Click);
                             conn.trusted_device = None;
                             conn.require_2fa.take();
                             if !conn.send_logon_response_and_keep_alive().await {
@@ -993,17 +948,7 @@ impl Connection<'_> {
                                 continue;
                             }
                             match clip {
-                                clipboard::ClipboardFile::Files { files } => {
-                                    let files = files.into_iter().map(|(f, s)| {
-                                        (f, s as i64)
-                                    }).collect::<Vec<_>>();
-                                    conn.post_file_audit(
-                                        FileAuditType::RemoteSend,
-                                        "",
-                                        files,
-                                        json!({}),
-                                    );
-                                }
+                            clipboard::ClipboardFile::Files { .. } => {}
                                 _ => {
                                     allow_err!(conn.stream.send(&clip_2_msg(clip)).await);
                                 }
@@ -1137,14 +1082,6 @@ impl Connection<'_> {
                         }
                     } else {
                         conn.file_timer = crate::rustdesk_interval(time::interval_at(Instant::now() + SEC30, SEC30));
-                    }
-                }
-                Ok(conns) = hbbs_rx.recv() => {
-                    if conns.contains(&id) {
-                        manual_disconnect = true;
-                        conn.send_close_reason_no_retry("Closed manually by web console").await;
-                        conn.on_close("web console", true).await;
-                        break;
                     }
                 }
                 Some((instant, value)) = rx_video.recv() => {
@@ -1323,9 +1260,6 @@ impl Connection<'_> {
             raii::AuthedConnID::check_remove_session(conn.inner.id(), conn.session_key());
         }
 
-        conn.post_conn_audit(json!({
-            "action": "close",
-        }));
         if let Some(s) = conn.server.upgrade() {
             let mut s = s.write().unwrap();
             s.remove_connection(&conn.inner);
@@ -1335,7 +1269,7 @@ impl Connection<'_> {
         conn.on_close("End", true).await;
         log::info!("#{} connection loop exited", id);
         let close_timeout = if conn.sent_final_message {
-            peer_close_timeout(conn.stream, is_kcp, manual_disconnect, conn.authorized)
+            peer_close_timeout(manual_disconnect, conn.authorized)
         } else {
             None
         };
@@ -1421,13 +1355,6 @@ impl Connection<'_> {
         log::debug!("Input thread exited");
     }
 
-    async fn post_seq_loop(mut rx: mpsc::UnboundedReceiver<(String, Value)>) {
-        while let Some((url, v)) = rx.recv().await {
-            allow_err!(Self::post_audit_async(url, v).await);
-        }
-        log::debug!("post_seq_loop exited");
-    }
-
     async fn try_port_forward_loop(
         &mut self,
         rx_from_cm: &mut mpsc::UnboundedReceiver<Data>,
@@ -1436,7 +1363,6 @@ impl Connection<'_> {
         if let Some(mut forward) = self.port_forward_socket.take() {
             log::info!("Running port forwarding loop");
             self.stream.set_raw();
-            let mut hbbs_rx = crate::hbbs_http::sync::signal_receiver();
             loop {
                 tokio::select! {
                     Some(data) = rx_from_cm.recv() => {
@@ -1477,12 +1403,6 @@ impl Connection<'_> {
                     _ = self.timer.tick() => {
                         if last_recv_time.elapsed() >= H1 {
                             bail!("Timeout");
-                        }
-                    }
-                    Ok(conns) = hbbs_rx.recv() => {
-                        if conns.contains(&self.inner.id) {
-                            // todo: check reconnect
-                            bail!("Closed manually by the web console");
                         }
                     }
                 }
@@ -1614,135 +1534,11 @@ impl Connection<'_> {
         let mut msg_out = Message::new();
         msg_out.set_hash(self.hash.clone());
         self.send(msg_out).await;
-        self.get_api_server();
-        let mut audit = json!({
-            "ip": addr.ip(),
-            "action": "new",
-        });
-        if let Some(audit_ref) = self.conn_audit_ref() {
-            audit["conn_audit_ref"] = json!(audit_ref);
-        }
-        self.post_conn_audit(audit);
         true
     }
 
-    fn get_api_server(&mut self) {
-        self.server_audit_conn = crate::get_audit_server(
-            Config::get_option("api-server"),
-            Config::get_option("custom-rendezvous-server"),
-            "conn".to_owned(),
-        );
-        self.server_audit_file = crate::get_audit_server(
-            Config::get_option("api-server"),
-            Config::get_option("custom-rendezvous-server"),
-            "file".to_owned(),
-        );
-    }
-
-    fn conn_audit_ref(&self) -> Option<&str> {
-        let audit_ref = self
-            .controlled_context
-            .as_ref()
-            .map(|c| c.conn_audit_ref.as_str())?;
-        if audit_ref.is_empty() {
-            None
-        } else {
-            Some(audit_ref)
-        }
-    }
-
-    fn post_conn_audit(&self, v: Value) {
-        if self.server_audit_conn.is_empty() {
-            return;
-        }
-        let url = self.server_audit_conn.clone();
-        let mut v = v;
-        v["id"] = json!(Config::get_id());
-        v["uuid"] = json!(crate::encode64(hbb_common::get_uuid()));
-        v["conn_id"] = json!(self.inner.id);
-        v["session_id"] = json!(self.lr.session_id);
-        // Unique per record; the api server dedups retried posts by it.
-        v["nonce"] = json!(uuid::Uuid::new_v4().to_string());
-        allow_err!(self.tx_post_seq.send((url, v)));
-    }
-
-    fn get_files_for_audit(job_type: fs::JobType, mut files: Vec<FileEntry>) -> Vec<(String, i64)> {
-        files
-            .drain(..)
-            .map(|f| {
-                (
-                    if job_type == fs::JobType::Printer {
-                        "Remote print".to_owned()
-                    } else {
-                        f.name
-                    },
-                    f.size as _,
-                )
-            })
-            .collect()
-    }
-
-    fn post_file_audit(
-        &self,
-        r#type: FileAuditType,
-        path: &str,
-        files: Vec<(String, i64)>,
-        info: Value,
-    ) {
-        if self.server_audit_file.is_empty() {
-            return;
-        }
-        let url = self.server_audit_file.clone();
-        let file_num = files.len();
-        let mut files = files;
-        files.sort_by(|a, b| b.1.cmp(&a.1));
-        files.truncate(10);
-        let is_file = files.len() == 1 && files[0].0.is_empty();
-        let mut info = info;
-        info["ip"] = json!(self.ip.clone());
-        info["name"] = json!(self.lr.my_name.clone());
-        info["num"] = json!(file_num);
-        info["files"] = json!(files);
-        let v = json!({
-            "id":json!(Config::get_id()),
-            "uuid":json!(crate::encode64(hbb_common::get_uuid())),
-            "peer_id":json!(self.lr.my_id),
-            "conn_id":json!(self.inner.id()),
-            "type": r#type as i8,
-            "path":path,
-            "is_file":is_file,
-            "info":json!(info).to_string(),
-            "nonce": uuid::Uuid::new_v4().to_string(),
-        });
-        tokio::spawn(async move {
-            allow_err!(Self::post_audit_async(url, v).await);
-        });
-    }
-
-    fn post_alarm_audit(&self, typ: AlarmAuditType, info: Value) {
-        let url = crate::get_audit_server(
-            Config::get_option("api-server"),
-            Config::get_option("custom-rendezvous-server"),
-            "alarm".to_owned(),
-        );
-        if url.is_empty() {
-            return;
-        }
-        let mut v = Value::default();
-        v["id"] = json!(Config::get_id());
-        v["uuid"] = json!(crate::encode64(hbb_common::get_uuid()));
-        v["typ"] = json!(typ as i8);
-        v["info"] = serde_json::Value::String(info.to_string());
-        v["conn_id"] = json!(self.inner.id());
-        v["nonce"] = json!(uuid::Uuid::new_v4().to_string());
-        if typ == AlarmAuditType::IpWhitelist || typ == AlarmAuditType::IdWhitelist {
-            if let Some(audit_ref) = self.conn_audit_ref() {
-                v["conn_audit_ref"] = json!(audit_ref);
-            }
-        }
-        tokio::spawn(async move {
-            allow_err!(Self::post_audit_async(url, v).await);
-        });
+    fn post_alarm_audit(&self, typ: AlarmAuditType, _info: Value) {
+        log::trace!("Connection alarm {}", typ as i32);
     }
 
     fn post_session_scope_violation_alarm(&self, message: &'static str) {
@@ -1762,119 +1558,20 @@ impl Connection<'_> {
         );
     }
 
-    async fn post_audit_async(url: String, v: Value) -> ResultType<String> {
-        // Audit records are compliance evidence; retry transport errors and
-        // 5xx (e.g. a reverse proxy answering while the api server restarts)
-        // so transient failures don't silently drop them. A 4xx is a
-        // deterministic rejection and fails immediately.
-        //
-        // The delays, not the attempt count, are what cover the case this exists
-        // for: a proxy answering 502 during a restart fails fast, so without them
-        // every attempt lands within a few seconds and none outlives the restart.
-        //
-        // The window is bounded on the other side: the api server only remembers a
-        // record's nonce for five minutes, so a retry arriving after that expired
-        // would be stored a second time. Counting attempts cannot bound it - one
-        // attempt is already up to 84s (post_request_ retries the TLS handshake up
-        // to four times at 12s each, then the TCP-proxy fallback adds 36s), and a
-        // suspend between attempts stretches the wall clock without limit. So stop
-        // by elapsed time instead, early enough that the last attempt still lands
-        // inside the server's window.
-        const RETRY_DEADLINE: Duration = Duration::from_secs(120);
-        // One delay per retry, so the attempt count follows from the table and the
-        // two cannot drift apart.
-        const RETRY_BACKOFF_SECS: [u64; 2] = [10, 30];
-        const ATTEMPTS: usize = RETRY_BACKOFF_SECS.len() + 1;
-        let body = v.to_string();
-        let started = Instant::now();
-        let mut attempt = 0usize;
-        loop {
-            attempt += 1;
-            let (retryable, err) =
-                match crate::post_request_with_status(url.clone(), body.clone(), "").await {
-                    Ok((status, text)) => {
-                        if (200..300).contains(&status) {
-                            // Success is an empty body. hbbs reports handler
-                            // failures (e.g. a db write error) as 200 with an
-                            // {"error": ...} body - retryable: the server
-                            // releases the record's nonce when its write fails,
-                            // so trying again is what stores the record. Any
-                            // other nonempty body did not come from the audit
-                            // handler (a proxy interposing a 2xx maintenance
-                            // page, a malformed error) and must not be mistaken
-                            // for storage, so it is retried rather than dropped.
-                            if text.trim().is_empty() {
-                                return Ok(text);
-                            }
-                            let server_err = serde_json::from_str::<Value>(&text)
-                                .ok()
-                                .and_then(|v| v.get("error")?.as_str().map(|s| s.to_owned()))
-                                .filter(|e| !e.is_empty());
-                            let (label, detail) = match &server_err {
-                                Some(e) => ("server error", e.as_str()),
-                                None => ("unexpected response body", text.as_str()),
-                            };
-                            let brief: String = detail.chars().take(128).collect();
-                            (true, format!("{}: {}", label, brief))
-                        } else {
-                            let brief: String = text.chars().take(128).collect();
-                            // 408 and 429 are the transient 4xx: the request timed
-                            // out upstream, or a proxy is shedding load. Every other
-                            // 4xx is a deterministic rejection and retrying it would
-                            // only delay the log line.
-                            let transient = status >= 500 || status == 408 || status == 429;
-                            (transient, format!("status {}: {}", status, brief))
-                        }
-                    }
-                    Err(e) => (true, e.to_string()),
-                };
-            let elapsed = started.elapsed();
-            if !retryable || attempt >= ATTEMPTS || elapsed >= RETRY_DEADLINE {
-                log::error!(
-                    "Audit post dropped (attempt {}/{}, {:?} elapsed): {}",
-                    attempt,
-                    ATTEMPTS,
-                    elapsed,
-                    err
-                );
-                bail!("{}", err);
-            }
-            log::warn!(
-                "Audit post failed (attempt {}/{}): {}",
-                attempt,
-                ATTEMPTS,
-                err
-            );
-            // In range by construction: the guard above returns at ATTEMPTS.
-            time::sleep(Duration::from_secs(RETRY_BACKOFF_SECS[attempt - 1])).await;
-            // Re-checked after the delay so no attempt starts past the deadline;
-            // the check above alone would let one begin up to a backoff later.
-            if started.elapsed() >= RETRY_DEADLINE {
-                log::error!(
-                    "Audit post dropped (attempt {}/{}, deadline passed during backoff): {}",
-                    attempt,
-                    ATTEMPTS,
-                    err
-                );
-                bail!("{}", err);
-            }
-        }
+    fn set_primary_auth(&mut self, method: PrimaryAuth) {
+        self.primary_auth = method;
     }
 
-    fn set_conn_audit_primary_auth(&mut self, method: ConnAuditPrimaryAuth) {
-        self.conn_audit_primary_auth = method;
+    fn set_second_factor(&mut self, two_factor: SecondFactor) {
+        self.second_factor = two_factor;
     }
 
-    fn set_conn_audit_two_factor(&mut self, two_factor: ConnAuditTwoFactor) {
-        self.conn_audit_two_factor = two_factor;
-    }
-
-    fn normalize_conn_audit_auth_fields(&mut self) {
+    fn normalize_auth_factors(&mut self) {
         if matches!(
-            self.conn_audit_primary_auth,
-            ConnAuditPrimaryAuth::Click | ConnAuditPrimaryAuth::SwitchSides
+            self.primary_auth,
+            PrimaryAuth::Click | PrimaryAuth::SwitchSides
         ) {
-            self.conn_audit_two_factor = ConnAuditTwoFactor::None;
+            self.second_factor = SecondFactor::None;
         }
     }
 
@@ -2009,16 +1706,16 @@ impl Connection<'_> {
         // Releases the budget `check_id_whitelist` charges against this address: only a peer
         // that got this far proved more than a self-reported id.
         self.clear_id_whitelist_failures();
-        let (conn_type, auth_conn_type) = if self.file_transfer.is_some() {
-            (1, AuthConnType::FileTransfer)
+        let auth_conn_type = if self.file_transfer.is_some() {
+            AuthConnType::FileTransfer
         } else if self.is_port_forward() {
-            (2, AuthConnType::PortForward)
+            AuthConnType::PortForward
         } else if self.view_camera {
-            (3, AuthConnType::ViewCamera)
+            AuthConnType::ViewCamera
         } else if self.terminal {
-            (4, AuthConnType::Terminal)
+            AuthConnType::Terminal
         } else {
-            (0, AuthConnType::Remote)
+            AuthConnType::Remote
         };
         self.authed_conn_id = Some(self::raii::AuthedConnID::new(
             self.inner.id(),
@@ -2032,15 +1729,7 @@ impl Connection<'_> {
             .unwrap()
             .get(&self.session_key())
             .map(|s| s.last_recv_time.clone());
-        self.normalize_conn_audit_auth_fields();
-        let mut audit = json!({"peer": ((&self.lr.my_id, &self.lr.my_name)), "type": conn_type});
-        if self.conn_audit_primary_auth != ConnAuditPrimaryAuth::None {
-            audit["primary_auth"] = json!(self.conn_audit_primary_auth.as_i64());
-        }
-        if self.conn_audit_two_factor != ConnAuditTwoFactor::None {
-            audit["two_factor"] = json!(self.conn_audit_two_factor.as_i64());
-        }
-        self.post_conn_audit(audit);
+        self.normalize_auth_factors();
         #[allow(unused_mut)]
         let mut username = crate::platform::get_active_username();
         let mut res = LoginResponse::new();
@@ -2564,7 +2253,6 @@ impl Connection<'_> {
         self.send_before_close(msg_out).await;
     }
 
-    /// For the last message before the connection closes, so WebRTC and KCP get to deliver it.
     async fn send_before_close(&mut self, msg: Message) {
         match self.stream.send(&msg).await {
             Ok(()) => self.sent_final_message = true,
@@ -2768,7 +2456,7 @@ impl Connection<'_> {
         if password::temporary_enabled() {
             let password = password::temporary_password();
             if self.validate_password_plain(&password) {
-                self.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::TemporaryPassword);
+                self.set_primary_auth(PrimaryAuth::TemporaryPassword);
                 raii::AuthedConnID::update_or_insert_session(
                     self.session_key(),
                     Some(password),
@@ -2792,7 +2480,7 @@ impl Connection<'_> {
                 if local_permanent_password_storage_is_usable_for_auth(&local_storage, &local_salt)
                     && self.validate_password_storage(&local_storage)
                 {
-                    self.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::PermanentPassword);
+                    self.set_primary_auth(PrimaryAuth::PermanentPassword);
                     print_fallback();
                     return true;
                 }
@@ -2801,7 +2489,7 @@ impl Connection<'_> {
                 if preset_permanent_password_storage_is_usable_for_auth(&hard, &salt)
                     && self.validate_preset_password_storage(&hard, &salt)
                 {
-                    self.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::PermanentPassword);
+                    self.set_primary_auth(PrimaryAuth::PermanentPassword);
                     print_fallback();
                     return true;
                 }
@@ -2827,9 +2515,9 @@ impl Connection<'_> {
                     || !tfa && self.validate_password_plain(&session.random_password))
             {
                 if tfa {
-                    self.set_conn_audit_two_factor(ConnAuditTwoFactor::Totp);
+                    self.set_second_factor(SecondFactor::Totp);
                 } else {
-                    self.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::TemporaryPassword);
+                    self.set_primary_auth(PrimaryAuth::TemporaryPassword);
                 }
                 log::info!("is recent session");
                 return true;
@@ -2860,7 +2548,7 @@ impl Connection<'_> {
         enable_prefix_option: &str,
         control_permissions: &Option<ControlPermissions>,
     ) -> bool {
-        use hbb_common::rendezvous_proto::control_permissions::Permission;
+        use hbb_common::direct_proto::control_permissions::Permission;
         if let Some(control_permissions) = control_permissions {
             let permission = match enable_prefix_option {
                 keys::OPTION_ENABLE_KEYBOARD => Some(Permission::keyboard),
@@ -3017,7 +2705,6 @@ impl Connection<'_> {
                     #[cfg(windows)]
                     if !crate::platform::is_prelogin()
                         && !err.to_string().contains(crate::platform::EXPLORER_EXE)
-                        && !crate::hbbs_http::sync::is_pro()
                     {
                         allow_err!(tx_from_cm_clone.send(Data::CmErr(err.to_string())));
                     }
@@ -3034,7 +2721,6 @@ impl Connection<'_> {
 
     async fn on_message(&mut self, msg: Message) -> bool {
         if let Some(message::Union::Misc(misc)) = &msg.union {
-            // Move the CloseReason forward, as this message needs to be received when unauthorized, especially for kcp.
             if let Some(misc::Union::CloseReason(s)) = &misc.union {
                 log::info!("receive close reason: {}", s);
                 self.on_close("Peer close", true).await;
@@ -3256,7 +2942,7 @@ impl Connection<'_> {
                     if res {
                         self.update_failure(failure, true, 1);
                         self.require_2fa.take();
-                        self.set_conn_audit_two_factor(ConnAuditTwoFactor::Totp);
+                        self.set_second_factor(SecondFactor::Totp);
                         if let Some(attempt) = self.trusted_device.as_mut() {
                             attempt.enroll = tfa.trust_this_device;
                         }
@@ -3321,7 +3007,7 @@ impl Connection<'_> {
                             }
                             self.from_switch = true;
                             self.trusted_device = None;
-                            self.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::SwitchSides);
+                            self.set_primary_auth(PrimaryAuth::SwitchSides);
                             if !self.send_logon_response_and_keep_alive().await {
                                 return false;
                             }
@@ -3593,18 +3279,9 @@ impl Connection<'_> {
                 }
                 #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
                 Some(message::Union::Cliprdr(clip)) => {
-                    if let Some(cliprdr::Union::Files(files)) = &clip.union {
-                        self.post_file_audit(
-                            FileAuditType::RemoteReceive,
-                            "",
-                            files
-                                .files
-                                .iter()
-                                .map(|f| (f.name.clone(), f.size as i64))
-                                .collect::<Vec<(String, i64)>>(),
-                            json!({}),
-                        );
-                    } else if is_file_data_request(&clip)
+                        if matches!(clip.union, Some(cliprdr::Union::Files(_))) {
+                            return true;
+                        } else if is_file_data_request(&clip)
                         && crate::get_builtin_option(keys::OPTION_ONE_WAY_FILE_TRANSFER) == "Y"
                     {
                         // One-way file transfer: never serve this side's clipboard files to the peer.
@@ -3650,19 +3327,7 @@ impl Connection<'_> {
 
                             for msg in out_msgs.into_iter() {
                                 if let Some(message::Union::Cliprdr(cliprdr)) = msg.union.as_ref() {
-                                    if let Some(cliprdr::Union::Files(files)) =
-                                        cliprdr.union.as_ref()
-                                    {
-                                        self.post_file_audit(
-                                            FileAuditType::RemoteSend,
-                                            "",
-                                            files
-                                                .files
-                                                .iter()
-                                                .map(|f| (f.name.clone(), f.size as i64))
-                                                .collect::<Vec<(String, i64)>>(),
-                                            json!({}),
-                                        );
+                                    if matches!(cliprdr.union, Some(cliprdr::Union::Files(_))) {
                                         continue;
                                     }
                                 }
@@ -3931,12 +3596,6 @@ impl Connection<'_> {
                                     total_size: r.total_size,
                                     conn_id: self.inner.id(),
                                 });
-                                self.post_file_audit(
-                                    FileAuditType::RemoteReceive,
-                                    &r.path,
-                                    Self::get_files_for_audit(fs::JobType::Generic, r.files),
-                                    json!({}),
-                                );
                                 self.file_transferred = true;
                             }
                             Some(file_action::Union::RemoveDir(d)) => {
@@ -4064,12 +3723,6 @@ impl Connection<'_> {
                         let sub = displays.sub.iter().map(|d| *d as usize).collect::<Vec<_>>();
                         let set = displays.set.iter().map(|d| *d as usize).collect::<Vec<_>>();
                         self.capture_displays(&add, &sub, &set).await;
-                    }
-                    #[cfg(windows)]
-                    Some(misc::Union::ToggleVirtualDisplay(t)) => {
-                        if !self.view_camera {
-                            self.toggle_virtual_display(t).await;
-                        }
                     }
                     Some(misc::Union::TogglePrivacyMode(t)) => {
                         if !self.view_camera {
@@ -4412,6 +4065,12 @@ impl Connection<'_> {
             // Check failure state
             let failure_scope = FailureScope::TerminalOsLogin;
             let (failure, res) = self.check_failure_with_scope(0, failure_scope).await;
+                    #[cfg(windows)]
+                    Some(misc::Union::ToggleVirtualDisplay(t)) => {
+                        if !self.view_camera {
+                            self.toggle_virtual_display(t).await;
+                        }
+                    }
             if !res {
                 log::warn!(
                     "OS credential login blocked by failure policy: ip={} conn_id={} scope={:?}",
@@ -4947,48 +4606,6 @@ impl Connection<'_> {
         }
     }
 
-    #[cfg(windows)]
-    async fn toggle_virtual_display(&mut self, t: ToggleVirtualDisplay) {
-        let make_msg = |text: String| {
-            let mut msg_out = Message::new();
-            let res = MessageBox {
-                msgtype: "nook-nocancel-hasclose".to_owned(),
-                title: "Virtual display".to_owned(),
-                text,
-                link: "".to_owned(),
-                ..Default::default()
-            };
-            msg_out.set_message_box(res);
-            msg_out
-        };
-
-        if t.on {
-            if !virtual_display_manager::is_virtual_display_supported() {
-                self.send(make_msg("idd_not_support_under_win10_2004_tip".to_string()))
-                    .await;
-            } else {
-                if let Err(e) = virtual_display_manager::plug_in_monitor(t.display as _, Vec::new())
-                {
-                    log::error!("Failed to plug in virtual display: {}", e);
-                    self.send(make_msg(format!(
-                        "Failed to plug in virtual display: {}",
-                        e
-                    )))
-                    .await;
-                }
-            }
-        } else {
-            if let Err(e) = virtual_display_manager::plug_out_monitor(t.display, false, true) {
-                log::error!("Failed to plug out virtual display {}: {}", t.display, e);
-                self.send(make_msg(format!(
-                    "Failed to plug out virtual displays: {}",
-                    e
-                )))
-                .await;
-            }
-        }
-    }
-
     async fn toggle_privacy_mode(&mut self, t: TogglePrivacyMode) {
         if t.on {
             self.turn_on_privacy(t.impl_key).await;
@@ -5330,6 +4947,48 @@ impl Connection<'_> {
                         };
                         msg_out.set_message_box(res);
                         self.send(msg_out).await;
+    #[cfg(windows)]
+    async fn toggle_virtual_display(&mut self, t: ToggleVirtualDisplay) {
+        let make_msg = |text: String| {
+            let mut msg_out = Message::new();
+            let res = MessageBox {
+                msgtype: "nook-nocancel-hasclose".to_owned(),
+                title: "Virtual display".to_owned(),
+                text,
+                link: "".to_owned(),
+                ..Default::default()
+            };
+            msg_out.set_message_box(res);
+            msg_out
+        };
+
+        if t.on {
+            if !virtual_display_manager::is_virtual_display_supported() {
+                self.send(make_msg("idd_not_support_under_win10_2004_tip".to_string()))
+                    .await;
+            } else {
+                if let Err(e) = virtual_display_manager::plug_in_monitor(t.display as _, Vec::new())
+                {
+                    log::error!("Failed to plug in virtual display: {}", e);
+                    self.send(make_msg(format!(
+                        "Failed to plug in virtual display: {}",
+                        e
+                    )))
+                    .await;
+                }
+            }
+        } else {
+            if let Err(e) = virtual_display_manager::plug_out_monitor(t.display, false, true) {
+                log::error!("Failed to plug out virtual display {}: {}", t.display, e);
+                self.send(make_msg(format!(
+                    "Failed to plug out virtual displays: {}",
+                    e
+                )))
+                .await;
+            }
+        }
+    }
+
                     }
                 } else {
                     if not_support_msg.is_empty() {
@@ -5647,16 +5306,7 @@ impl Connection<'_> {
                 let file_entries: Vec<FileEntry> = dir.entries.into();
 
                 // Send file directory to client
-                self.send(fs::new_dir(id, path_str.clone(), file_entries.clone()))
-                    .await;
-
-                // Post audit for file transfer
-                self.post_file_audit(
-                    FileAuditType::RemoteSend,
-                    &path_str,
-                    Self::get_files_for_audit(fs::JobType::Generic, file_entries),
-                    json!({}),
-                );
+        self.send(fs::new_dir(id, path_str, file_entries)).await;
 
                 // CM will handle the actual file reading and send blocks via IPC
                 self.file_transferred = true;
@@ -5769,24 +5419,11 @@ impl Connection<'_> {
 
     async fn process_new_read_job(&mut self, mut job: fs::TransferJob, path: String) {
         let files = job.files().to_owned();
-        let job_type = job.r#type;
-        self.send(fs::new_dir(job.id, path.clone(), files.clone()))
-            .await;
+        self.send(fs::new_dir(job.id, path, files)).await;
         job.is_remote = true;
         job.conn_id = self.inner.id();
         self.read_jobs.push(job);
         self.file_timer = crate::rustdesk_interval(time::interval(MILLI1));
-        let audit_path = if job_type == fs::JobType::Printer {
-            "Remote print".to_owned()
-        } else {
-            path
-        };
-        self.post_file_audit(
-            FileAuditType::RemoteSend,
-            &audit_path,
-            Self::get_files_for_audit(job_type, files),
-            json!({}),
-        );
     }
 
     async fn handle_all_files_result(
@@ -6354,7 +5991,6 @@ impl Connection<'_> {
             // keep them allowed to avoid breaking existing clients that may send them.
             | Some(misc::Union::MessageQuery(_))
             | Some(misc::Union::TogglePrivacyMode(_))
-            | Some(misc::Union::ToggleVirtualDisplay(_))
             | Some(misc::Union::ChangeResolution(_))
             | Some(misc::Union::ChangeDisplayResolution(_)) => true,
             Some(misc::Union::Option(option)) => Self::is_view_camera_scoped_option(option),
@@ -6475,7 +6111,6 @@ impl Connection<'_> {
             Some(misc::Union::CaptureDisplays(_)) => "misc.capture_displays",
             Some(misc::Union::ClientRecordStatus(_)) => "misc.client_record_status",
             Some(misc::Union::TogglePrivacyMode(_)) => "misc.toggle_privacy_mode",
-            Some(misc::Union::ToggleVirtualDisplay(_)) => "misc.toggle_virtual_display",
             Some(misc::Union::SelectedSid(_)) => "misc.selected_sid",
             Some(misc::Union::ChangeResolution(_)) => "misc.change_resolution",
             Some(misc::Union::ChangeDisplayResolution(_)) => "misc.change_display_resolution",
@@ -6719,6 +6354,7 @@ async fn start_ipc(
         for _ in 0..20 {
             sleep(0.3).await;
             if let Ok(s) = crate::ipc::connect(1000, "_cm").await {
+            | Some(misc::Union::ToggleVirtualDisplay(_))
                 stream = Some(s);
                 break;
             }
@@ -6815,11 +6451,6 @@ pub enum AlarmAuditType {
     IdWhitelist = 10,
 }
 
-pub enum FileAuditType {
-    RemoteSend = 0,
-    RemoteReceive = 1,
-}
-
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct FileActionLog {
@@ -6844,6 +6475,7 @@ struct FileRemoveLogControl {
     removed_dirs: Vec<FileRemoveDir>,
 }
 
+            Some(misc::Union::ToggleVirtualDisplay(_)) => "misc.toggle_virtual_display",
 impl FileRemoveLogControl {
     fn new(conn_id: i32) -> Self {
         FileRemoveLogControl {
@@ -7110,7 +6742,7 @@ impl Retina {
 /// Get control permission state from CONTROL_PERMISSIONS_ARRAY.
 /// Returns: Some(false) if any disable, Some(true) if any enable (and no disable), None if not set.
 pub fn get_control_permission_state(
-    permission: hbb_common::rendezvous_proto::control_permissions::Permission,
+    permission: hbb_common::direct_proto::control_permissions::Permission,
     disable_if_has_disabled: bool,
 ) -> Option<bool> {
     let control_permissions = CONTROL_PERMISSIONS_ARRAY.lock().unwrap();
@@ -7404,19 +7036,11 @@ mod raii {
 }
 
 // An empty whitelist allows everyone.
-//
-// A peer connecting across servers reports `<its id>@<its own server>` (see
-// `create_login_msg`), so the bare id is matched as well. That suffix is self-asserted and
-// unsigned, so matching only the full form would reject the honest cross-server peer while
-// an attacker just reports the bare id: it can produce false rejects but no true ones.
 fn id_whitelist_allows(id_whitelist: &[String], my_id: &str) -> bool {
     if id_whitelist.is_empty() {
         return true;
     }
-    let bare_id = my_id.split('@').next().unwrap_or(my_id);
-    id_whitelist
-        .iter()
-        .any(|x| wildcard_match(x, my_id) || wildcard_match(x, bare_id))
+    id_whitelist.iter().any(|entry| wildcard_match(entry, my_id))
 }
 
 // Drop `keys` whose last failure (`.0`, in minutes) is at least `window` old. A backwards
@@ -7497,14 +7121,13 @@ mod test {
         UNAUTHORIZED_CONNS.lock().unwrap().len()
     }
 
-    #[tokio::test]
-    async fn tcp_pending_manual_disconnect_has_a_one_second_grace_period() {
-        let (host, _peer, _) = stalled_incoming().await;
+    #[test]
+    fn tcp_pending_manual_disconnect_has_a_one_second_grace_period() {
         assert_eq!(
-            peer_close_timeout(&host, false, true, false),
+            peer_close_timeout(true, false),
             Some(Duration::from_secs(1))
         );
-        assert_eq!(peer_close_timeout(&host, false, false, false), None);
+        assert_eq!(peer_close_timeout(false, false), None);
     }
 
     #[tokio::test]
@@ -7527,14 +7150,12 @@ mod test {
                 controlled.send(block).await.unwrap();
                 let close = misc_msg(|m| m.set_close_reason(reason.into()));
                 controlled.send(&close).await.unwrap();
-                let timeout = peer_close_timeout(&controlled, false, true, true).unwrap();
+                let timeout = peer_close_timeout(true, true).unwrap();
                 wait_for_peer_close(&mut controlled, timeout).await;
             };
             let upload_block = upload_block.clone();
             let client = async move {
-                let Stream::Tcp(tcp) = &mut controller else {
-                    unreachable!("expected loopback TCP");
-                };
+            let tcp = &mut controller;
                 let (writer, mut reader) = (&mut tcp.0).split();
                 let upload = stream::repeat(upload_block).map(Ok).forward(writer);
                 let receive = async {
@@ -7556,61 +7177,6 @@ mod test {
                 .await
                 .unwrap();
         }
-    }
-
-    #[tokio::test]
-    async fn webrtc_controller_receives_manual_disconnect_reason() {
-        use hbb_common::webrtc::WebRTCStream;
-
-        let (mut controller, mut controlled) = timeout(30_000, async {
-            let offerer = WebRTCStream::new("", false, 20000).await.unwrap();
-            let offer = offerer.get_local_endpoint().await.unwrap();
-            let answerer = WebRTCStream::new(&offer, false, 20000).await.unwrap();
-            let answer = answerer.get_local_endpoint().await.unwrap();
-            offerer.set_remote_endpoint(&answer).await.unwrap();
-            (Stream::WebRTC(offerer), Stream::WebRTC(answerer))
-        })
-        .await
-        .expect("WebRTC setup timed out");
-
-        let reason = "Closed manually by the peer";
-        let message = misc_msg(|m| m.set_close_reason(reason.into()));
-        let ping = msg(|m| m.set_test_delay(TestDelay::new()));
-        controller.send(&ping).await.unwrap();
-        controlled.send(&message).await.unwrap();
-        let reader = tokio::spawn(async move {
-            time::sleep(Duration::from_millis(100)).await;
-            let frame = controller.next_timeout(3000).await.expect("close reason");
-            Message::parse_from_bytes(&frame.unwrap()).unwrap()
-        });
-        let timeout = peer_close_timeout(&controlled, false, true, true).unwrap();
-        wait_for_peer_close(&mut controlled, timeout).await;
-        drop(controlled);
-        assert_eq!(reader.await.unwrap().misc().close_reason(), reason);
-    }
-
-    #[tokio::test]
-    async fn kcp_controller_receives_manual_disconnect_reason() {
-        let ((_controller_guard, mut controller), (controlled_guard, mut controlled)) =
-            crate::kcp_stream::tests::establish().await;
-        let reason = "Closed manually by the peer";
-        let sender = tokio::spawn(async move {
-            let message = misc_msg(|m| m.set_close_reason(reason.into()));
-            controlled.send(&message).await.unwrap();
-            let timeout = peer_close_timeout(&controlled, true, true, true).unwrap();
-            wait_for_peer_close(&mut controlled, timeout).await;
-            drop(controlled);
-            drop(controlled_guard);
-        });
-        let frame = controller
-            .next_timeout(3000)
-            .await
-            .expect("close reason")
-            .unwrap();
-        let message = Message::parse_from_bytes(&frame).unwrap();
-        assert_eq!(message.misc().close_reason(), reason);
-        drop(controller);
-        sender.await.unwrap();
     }
 
     #[test]
@@ -7650,24 +7216,20 @@ mod test {
         assert!(admit_unauthorized(1_000_102, a).is_some());
     }
 
-    /// A loopback TCP connection as create_tcp_connection sees it, and the controller's end,
-    /// which never speaks: the connection stalls in the identity handshake.
+    /// A TCP pair awaiting a login request.
     async fn stalled_incoming() -> (Stream, Stream, SocketAddr) {
         let listener = hbb_common::tcp::new_listener("127.0.0.1:0", false)
             .await
             .unwrap();
         let host = listener.local_addr().unwrap().to_string();
-        let controller = hbb_common::socket_client::connect_tcp_local(host, None, 3000)
+            let controller = Stream::new(host, None, 3000)
             .await
             .unwrap();
         let (accepted, addr) = listener.accept().await.unwrap();
-        let served = Stream::Tcp(hbb_common::tcp::FramedStream::from(accepted, addr));
+        let served = Stream::from(accepted, addr);
         (served, controller, addr)
     }
 
-    // Live connections, not bookkeeping: with the limit reached by connections stalled in the
-    // handshake, one more arrival is refused and the oldest handshake is ended at once, not on
-    // a timer tick, so the live count never exceeds the limit and a place opens only then.
     #[tokio::test]
     async fn test_unauthorized_limit_bounds_live_handshakes() {
         let _serial = UNAUTHORIZED_TESTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -7681,7 +7243,7 @@ mod test {
             let addr: SocketAddr = format!("192.0.2.{}:1", i + 1).parse().unwrap();
             let server = server.clone();
             handshakes.push(tokio::spawn(async move {
-                crate::server::create_tcp_connection(server, served, addr, true, Default::default())
+                crate::server::create_tcp_connection(server, served, addr, Default::default())
                     .await
             }));
         }
@@ -7700,14 +7262,13 @@ mod test {
             server.clone(),
             served,
             addr,
-            true,
             Default::default(),
         )
         .await;
         assert!(refused.is_err());
         let ended = hbb_common::timeout(2000, handshakes.remove(0)).await;
         assert!(
-            matches!(ended, Ok(Ok(Err(_)))),
+            matches!(ended, Ok(Ok(Ok(())))),
             "the oldest handshake ends on eviction"
         );
         assert_eq!(unauthorized_count(), MAX_UNAUTHORIZED_CONNS - 1);
@@ -7719,45 +7280,46 @@ mod test {
         drop(controllers);
         for h in handshakes {
             assert!(
-                matches!(hbb_common::timeout(3000, h).await, Ok(Ok(Err(_)))),
+                matches!(hbb_common::timeout(3000, h).await, Ok(Ok(Ok(())))),
                 "a stalled handshake ends when its controller goes"
             );
         }
         assert_eq!(unauthorized_count(), 0, "no handshake outlives the test");
     }
 
-    // The cap is on before the identity handshake reads. A header declaring one byte over it,
-    // written to the wire as the codec would read it, ends the handshake on the header alone -
-    // the payload is neither waited for nor read - and releases the place the connection held.
+    // The decoder must close on the header alone, without waiting for the payload.
     #[tokio::test]
     async fn test_unauthorized_frame_is_refused_on_its_header() {
         use hbb_common::tokio::io::AsyncWriteExt;
         let _serial = UNAUTHORIZED_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let server = crate::server::new_for_test();
-        let listener = hbb_common::tcp::new_listener("127.0.0.1:0", false)
-            .await
-            .unwrap();
-        let (controller, accepted) = tokio::join!(
-            tokio::net::TcpStream::connect(listener.local_addr().unwrap()),
-            listener.accept()
-        );
-        let (mut controller, (accepted, addr)) = (controller.unwrap(), accepted.unwrap());
-        let served = Stream::Tcp(hbb_common::tcp::FramedStream::from(accepted, addr));
+        let (served, mut controller, addr) = stalled_incoming().await;
         let handshake = tokio::spawn(async move {
-            crate::server::create_tcp_connection(server, served, addr, true, Default::default())
+            crate::server::create_tcp_connection(server, served, addr, Default::default())
                 .await
         });
+        let challenge = controller.next_timeout(2000).await.unwrap().unwrap();
+        assert!(Message::parse_from_bytes(&challenge).unwrap().has_hash());
         let n = MAX_UNAUTHORIZED_MESSAGE + 1;
         controller
+            .get_mut()
             .write_all(&(((n << 2) | 0x3) as u32).to_le_bytes())
             .await
             .unwrap();
-        match hbb_common::timeout(2000, handshake).await {
-            Ok(Ok(Err(e))) => assert!(e.to_string().contains("Too big packet"), "{}", e),
-            Ok(Ok(Ok(_))) => panic!("a frame over the cap was accepted"),
-            Ok(Err(e)) => panic!("the handshake task panicked: {}", e),
-            Err(_) => panic!("the handshake waited for a payload the header should have refused"),
-        }
+        hbb_common::timeout(2000, handshake)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        // The initial delay probe can already be queued behind the challenge.
+        hbb_common::timeout(2000, async {
+            if let Some(Ok(frame)) = controller.next().await {
+                assert!(Message::parse_from_bytes(&frame).unwrap().has_test_delay());
+                assert!(!matches!(controller.next().await, Some(Ok(_))));
+            }
+        })
+        .await
+        .unwrap();
         assert_eq!(unauthorized_count(), 0);
     }
 
@@ -7871,57 +7433,16 @@ mod test {
 
         // An empty whitelist allows everyone.
         assert!(id_whitelist_allows(&[], "123456789"));
-
-        // Same server: the peer reports a bare id.
         assert!(id_whitelist_allows(&list(&["123456789"]), "123456789"));
         assert!(!id_whitelist_allows(&list(&["123456789"]), "987654321"));
 
-        // Cross server: the peer appends its own server, which must not reject it.
-        assert!(id_whitelist_allows(
-            &list(&["123456789"]),
-            "123456789@example.com:21116"
-        ));
-        // Cross server from web, whose server is a WebSocket URI.
-        assert!(id_whitelist_allows(
-            &list(&["123456789"]),
-            "123456789@wss://example.com:21118/ws/id"
-        ));
-        // A different id is still rejected, suffix or not.
-        assert!(!id_whitelist_allows(
-            &list(&["123456789"]),
-            "987654321@example.com:21116"
-        ));
-
-        // An entry pinned to one server keeps matching that exact form.
-        assert!(id_whitelist_allows(
-            &list(&["123456789@example.com:21116"]),
-            "123456789@example.com:21116"
-        ));
-        assert!(!id_whitelist_allows(
-            &list(&["123456789@example.com:21116"]),
-            "123456789@other.com:21116"
-        ));
-        // ... and no longer matches the bare id, which is the point of pinning.
-        assert!(!id_whitelist_allows(
-            &list(&["123456789@example.com:21116"]),
-            "123456789"
-        ));
-
-        // Wildcards keep working on both forms.
+        assert!(!id_whitelist_allows(&list(&["123456789"]), "123456789@example.com"));
         assert!(id_whitelist_allows(&list(&["abc*"]), "abcdef"));
-        assert!(id_whitelist_allows(
-            &list(&["abc*"]),
-            "abcdef@example.com:21116"
-        ));
-        assert!(id_whitelist_allows(
-            &list(&["*"]),
-            "123456789@example.com:21116"
-        ));
 
         // Any entry of the list is enough.
         assert!(id_whitelist_allows(
             &list(&["111111111", "123456789", "222222222"]),
-            "123456789@example.com:21116"
+            "123456789"
         ));
     }
 
@@ -8071,10 +7592,6 @@ mod test {
                         None,
                     ),
                     (
-                        misc_msg(|m| m.set_toggle_virtual_display(ToggleVirtualDisplay::new())),
-                        Some("misc.toggle_virtual_display"),
-                    ),
-                    (
                         misc_msg(|m| m.set_change_resolution(Resolution::new())),
                         Some("misc.change_resolution"),
                     ),
@@ -8124,10 +7641,6 @@ mod test {
                     ),
                     (
                         misc_msg(|m| m.set_toggle_privacy_mode(TogglePrivacyMode::new())),
-                        None,
-                    ),
-                    (
-                        misc_msg(|m| m.set_toggle_virtual_display(ToggleVirtualDisplay::new())),
                         None,
                     ),
                     (
@@ -8277,3 +7790,11 @@ mod test {
         assert!(!replaced_by(&conn(3, remote, key(7, "other")), 2, &mine));
     }
 }
+                    (
+                        misc_msg(|m| m.set_toggle_virtual_display(ToggleVirtualDisplay::new())),
+                        Some("misc.toggle_virtual_display"),
+                    ),
+                    ),
+                    (
+                        misc_msg(|m| m.set_toggle_virtual_display(ToggleVirtualDisplay::new())),
+                        None,

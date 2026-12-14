@@ -33,7 +33,7 @@ mod tests {
     use crate::{client, flutter::FlutterHandler, ui_session_interface::Session};
     use base::message_proto::{Hash, Message, PeerInfo};
     use hbb_common::{
-        config::PeerConfig, protobuf::Message as _, rendezvous_proto::ConnType, tcp::FramedStream,
+        config::PeerConfig, protobuf::Message as _, direct_proto::ConnType,
         tokio, Stream,
     };
 
@@ -43,8 +43,8 @@ mod tests {
         let client = tokio::net::TcpStream::connect(addr).await.unwrap();
         let (socket, addr) = listener.accept().await.unwrap();
         (
-            Stream::Tcp(FramedStream::from(client, listener.local_addr().unwrap())),
-            Stream::Tcp(FramedStream::from(socket, addr)),
+            Stream::from(client, listener.local_addr().unwrap()),
+            Stream::from(socket, addr),
         )
     }
 
@@ -71,9 +71,7 @@ mod tests {
                 false,
                 false,
                 String::new(),
-                false,
                 String::new(),
-                false,
                 None,
                 method.to_owned(),
             );
@@ -129,7 +127,6 @@ mod tests {
                     lc.conn_type = conn_type;
                     lc.config.password = vec![1; 32];
                     lc.password = vec![2; 32];
-                    lc.shared_password = Some("shared password".into());
                     let token = lc.get_conn_token();
                     if skip {
                         assert!(lc.set_login_method("request-approval"));
@@ -203,21 +200,19 @@ mod tests {
     }
 
     #[test]
-    fn request_approval_does_not_save_personal_ab_password() {
-        for request_approval in [false, true] {
+    fn remember_only_saves_explicit_passwords() {
+        for using_builtin in [false, true] {
             let mut lc = client::LoginConfigHandler::default();
-            lc.id = format!("request-approval-ab-password-test-{}", uuid::Uuid::new_v4());
+            lc.id = format!("remember-password-test-{}", uuid::Uuid::new_v4());
             lc.password = vec![3; 32];
-            lc.password_source = client::PasswordSource::PersonalAb(lc.password.clone());
-            if request_approval {
-                assert!(lc.set_login_method("request-approval"));
-            }
+            lc.remember = true;
+            lc.using_builtin_password = using_builtin;
             lc.handle_peer_info(&PeerInfo::default());
             let saved = PeerConfig::load(&lc.id).password;
             PeerConfig::remove(&lc.id);
             assert_eq!(
                 saved,
-                if request_approval {
+                if using_builtin {
                     Vec::new()
                 } else {
                     lc.password
@@ -239,8 +234,6 @@ mod tests {
             lc.initialize(
                 id.clone(),
                 ConnType::DEFAULT_CONN,
-                None,
-                false,
                 None,
                 None,
                 None,

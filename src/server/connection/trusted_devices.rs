@@ -1,4 +1,4 @@
-use super::{ConnAuditPrimaryAuth, ConnAuditTwoFactor, Connection};
+use super::{PrimaryAuth, SecondFactor, Connection};
 use crate::trusted_devices::{
     authority::Unavailable,
     host::{self, LoginProof},
@@ -8,7 +8,7 @@ use base::message_proto::LoginResponse;
 
 impl Connection<'_> {
     pub(super) async fn begin_trusted_device(&mut self) -> bool {
-        if self.conn_audit_primary_auth != ConnAuditPrimaryAuth::PermanentPassword
+        if self.primary_auth != PrimaryAuth::PermanentPassword
             || (!self.stream.is_secured() && !crate::common::is_direct_ip_access(&self.lr.username))
             || self.require_2fa.is_none()
             || self.from_switch
@@ -30,7 +30,7 @@ impl Connection<'_> {
                 self.require_2fa = Some(totp);
                 if valid {
                     self.require_2fa = None;
-                    self.set_conn_audit_two_factor(ConnAuditTwoFactor::TrustedDevice);
+                    self.set_second_factor(SecondFactor::TrustedDevice);
                 }
                 true
             }
@@ -45,7 +45,7 @@ impl Connection<'_> {
     pub(super) async fn check_trusted_device(&mut self) -> bool {
         if let Some(attempt) = self.trusted_device.as_mut() {
             if let Err(error) = attempt.check().await {
-                if self.conn_audit_two_factor == ConnAuditTwoFactor::Totp
+                if self.second_factor == SecondFactor::Totp
                     && error.is::<Unavailable>()
                 {
                     // Retain the ticket for the final authentication check.
@@ -68,7 +68,7 @@ impl Connection<'_> {
             return true;
         };
         if !response.has_peer_info()
-            || self.conn_audit_primary_auth != ConnAuditPrimaryAuth::PermanentPassword
+            || self.primary_auth != PrimaryAuth::PermanentPassword
         {
             return true;
         }
@@ -85,7 +85,7 @@ impl Connection<'_> {
                 true
             }
             Err(error) => {
-                if self.conn_audit_two_factor == ConnAuditTwoFactor::Totp
+                if self.second_factor == SecondFactor::Totp
                     && error.is::<Unavailable>()
                 {
                     host::log_unavailable(&error);

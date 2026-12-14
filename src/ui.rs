@@ -102,7 +102,6 @@ pub fn start(args: &mut [String]) {
     }
     if args.is_empty() {
         std::thread::spawn(move || check_zombie());
-        crate::common::check_software_update();
         frame.event_handler(UI {});
         frame.sciter_handler(UIHostHandler {});
         page = "index.html";
@@ -200,6 +199,10 @@ impl UI {
         recent_sessions_updated()
     }
 
+    fn get_local_endpoints(&self) -> String {
+        crate::lan::direct::local_endpoints()
+    }
+
     fn get_id(&self) -> String {
         ipc::get_id()
     }
@@ -252,10 +255,6 @@ impl UI {
         show_run_without_install()
     }
 
-    fn get_license(&self) -> String {
-        get_license()
-    }
-
     fn get_option(&self, key: String) -> String {
         get_option(key)
     }
@@ -284,10 +283,6 @@ impl UI {
         set_peer_option(id, name, value)
     }
 
-    fn using_public_server(&self) -> bool {
-        crate::using_public_server()
-    }
-
     fn is_incoming_only(&self) -> bool {
         hbb_common::config::is_incoming_only()
     }
@@ -304,16 +299,8 @@ impl UI {
         hbb_common::config::is_disable_settings()
     }
 
-    pub fn is_disable_account(&self) -> bool {
-        hbb_common::config::is_disable_account()
-    }
-
     pub fn is_disable_installation(&self) -> bool {
         hbb_common::config::is_disable_installation()
-    }
-
-    pub fn is_disable_ab(&self) -> bool {
-        hbb_common::config::is_disable_ab()
     }
 
     fn get_options(&self) -> Value {
@@ -324,10 +311,6 @@ impl UI {
             m.set_item(k, v);
         }
         m
-    }
-
-    fn test_if_valid_server(&self, host: String, test_with_proxy: bool) -> String {
-        test_if_valid_server(host, test_with_proxy)
     }
 
     fn get_sound_inputs(&self) -> Value {
@@ -358,14 +341,6 @@ impl UI {
 
     fn install_options(&self) -> String {
         install_options()
-    }
-
-    fn get_socks(&self) -> Value {
-        Value::from_iter(get_socks())
-    }
-
-    fn set_socks(&self, proxy: String, username: String, password: String) {
-        set_socks(proxy, username, password)
     }
 
     fn is_installed(&self) -> bool {
@@ -427,7 +402,6 @@ impl UI {
         let mut v = Value::array(0);
         let x = get_connect_status();
         v.push(x.status_num);
-        v.push(x.key_confirmed);
         v.push(x.id);
         v
     }
@@ -490,8 +464,8 @@ impl UI {
         crate::lan::send_wol(id)
     }
 
-    fn new_remote(&mut self, id: String, remote_type: String, force_relay: bool) {
-        new_remote(id, remote_type, force_relay)
+    fn new_remote(&mut self, id: String, remote_type: String) {
+        new_remote(id, remote_type)
     }
 
     fn is_process_trusted(&mut self, _prompt: bool) -> bool {
@@ -518,14 +492,6 @@ impl UI {
         current_is_wayland()
     }
 
-    fn get_software_update_url(&self) -> String {
-        crate::SOFTWARE_UPDATE_URL.lock().unwrap().clone()
-    }
-
-    fn get_new_version(&self) -> String {
-        get_new_version()
-    }
-
     fn get_version(&self) -> String {
         get_version()
     }
@@ -536,29 +502,6 @@ impl UI {
 
     fn get_app_name(&self) -> String {
         get_app_name()
-    }
-
-    fn get_software_ext(&self) -> String {
-        #[cfg(windows)]
-        let p = "exe";
-        #[cfg(target_os = "macos")]
-        let p = "dmg";
-        #[cfg(target_os = "linux")]
-        let p = "deb";
-        p.to_owned()
-    }
-
-    fn get_software_store_path(&self) -> String {
-        let mut p = std::env::temp_dir();
-        let name = crate::SOFTWARE_UPDATE_URL
-            .lock()
-            .unwrap()
-            .split("/")
-            .last()
-            .map(|x| x.to_owned())
-            .unwrap_or(crate::get_app_name());
-        p.push(name);
-        format!("{}.{}", p.to_string_lossy(), self.get_software_ext())
     }
 
     fn create_shortcut(&self, _id: String) {
@@ -605,30 +548,8 @@ impl UI {
         allow_err!(std::process::Command::new(p).arg(url).spawn());
     }
 
-    fn change_id(&self, id: String) {
-        reset_async_job_status();
-        let old_id = self.get_id();
-        change_id_shared(id, old_id);
-    }
-
-    fn http_request(&self, url: String, method: String, body: Option<String>, header: String) {
-        http_request(url, method, body, header)
-    }
-
-    fn post_request(&self, url: String, body: String, header: String) {
-        post_request(url, body, header)
-    }
-
-    fn is_ok_change_id(&self) -> bool {
-        hbb_common::machine_uid::get().is_ok()
-    }
-
     fn get_async_job_status(&self) -> String {
         get_async_job_status()
-    }
-
-    fn get_http_status(&self, url: String) -> Option<String> {
-        get_async_http_status(url)
     }
 
     fn t(&self, name: String) -> String {
@@ -637,10 +558,6 @@ impl UI {
 
     fn is_xfce(&self) -> bool {
         crate::platform::is_xfce()
-    }
-
-    fn get_api_server(&self) -> String {
-        get_api_server()
     }
 
     fn has_hwcodec(&self) -> bool {
@@ -657,10 +574,6 @@ impl UI {
 
     fn video_save_directory(&self, root: bool) -> String {
         video_save_directory(root)
-    }
-
-    fn handle_relay_id(&self, id: String) -> String {
-        handle_relay_id(&id).to_owned()
     }
 
     fn get_login_device_info(&self) -> String {
@@ -722,16 +635,13 @@ impl UI {
 impl sciter::EventHandler for UI {
     sciter::dispatch_script_call! {
         fn t(String);
-        fn get_api_server();
         fn is_xfce();
-        fn using_public_server();
         fn is_custom_client();
         fn is_outgoing_only();
         fn is_incoming_only();
         fn is_disable_settings();
-        fn is_disable_account();
         fn is_disable_installation();
-        fn is_disable_ab();
+        fn get_local_endpoints();
         fn get_id();
         fn temporary_password();
         fn update_temporary_password();
@@ -742,7 +652,7 @@ impl sciter::EventHandler for UI {
         fn set_remote_id(String);
         fn closing(i32, i32, i32, i32);
         fn get_size();
-        fn new_remote(String, String, bool);
+        fn new_remote(String, String);
         fn send_wol(String);
         fn remove_peer(String);
         fn remove_discovered(String);
@@ -760,8 +670,6 @@ impl sciter::EventHandler for UI {
         fn get_supported_privacy_mode_impls();
         fn is_root();
         fn is_release();
-        fn set_socks(String, String, String);
-        fn get_socks();
         fn is_share_rdp();
         fn set_share_rdp(bool);
         fn is_installed_lower_version();
@@ -782,26 +690,17 @@ impl sciter::EventHandler for UI {
         fn peer_has_password(String);
         fn forget_password(String);
         fn set_peer_option(String, String, String);
-        fn get_license();
-        fn test_if_valid_server(String, bool);
         fn get_sound_inputs();
         fn set_options(Value);
         fn set_option(String, String);
-        fn get_software_update_url();
-        fn get_new_version();
         fn get_version();
         fn get_fingerprint();
         fn update_me(String);
         fn show_run_without_install();
         fn run_without_install();
         fn get_app_name();
-        fn get_software_store_path();
-        fn get_software_ext();
         fn open_url(String);
-        fn change_id(String);
         fn get_async_job_status();
-        fn post_request(String, String, String);
-        fn is_ok_change_id();
         fn create_shortcut(String);
         fn discover();
         fn get_lan_peers();
@@ -810,7 +709,6 @@ impl sciter::EventHandler for UI {
         fn has_vram();
         fn get_langs();
         fn video_save_directory(bool);
-        fn handle_relay_id(String);
         fn get_login_device_info();
         fn support_remove_wallpaper();
         fn has_valid_2fa();

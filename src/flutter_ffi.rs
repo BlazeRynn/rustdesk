@@ -18,7 +18,7 @@ use flutter_rust_bridge::{StreamSink, SyncReturn};
 use hbb_common::{
     config::{self, LocalConfig, PeerConfig, PeerInfoSerde},
     lazy_static, log,
-    rendezvous_proto::ConnType,
+    direct_proto::ConnType,
     ResultType,
 };
 use base::{
@@ -68,14 +68,11 @@ fn initialize(app_dir: &str, custom_client_config: &str) {
         crate::platform::android_log::initialize();
         #[cfg(feature = "mediacodec")]
         scrap::mediacodec::check_mediacodec();
-        crate::common::test_rendezvous_server();
-        crate::common::test_nat_type();
     }
     #[cfg(target_os = "ios")]
     {
         use hbb_common::env_logger::*;
         init_from_env(Env::default().filter_or(DEFAULT_FILTER_ENV, "debug"));
-        crate::common::test_nat_type();
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
@@ -159,9 +156,7 @@ pub fn session_add_sync(
     is_rdp: bool,
     is_terminal: bool,
     switch_uuid: String,
-    force_relay: bool,
     password: String,
-    is_shared_password: bool,
     conn_token: Option<String>,
     login_method: String,
 ) -> SyncReturn<String> {
@@ -174,9 +169,7 @@ pub fn session_add_sync(
         is_rdp,
         is_terminal,
         &switch_uuid,
-        force_relay,
         password,
-        is_shared_password,
         conn_token,
         &login_method,
     );
@@ -362,9 +355,9 @@ pub fn session_get_is_recording(session_id: SessionID) -> SyncReturn<bool> {
     }
 }
 
-pub fn session_reconnect(session_id: SessionID, force_relay: bool) {
+pub fn session_reconnect(session_id: SessionID) {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
-        session.reconnect(force_relay);
+        session.reconnect();
     }
     session_on_waiting_for_image_dialog_show(session_id);
 }
@@ -1003,16 +996,8 @@ pub fn main_get_login_device_info() -> SyncReturn<String> {
     SyncReturn(get_login_device_info_json())
 }
 
-pub fn main_change_id(new_id: String) {
-    change_id(new_id)
-}
-
 pub fn main_get_async_status() -> String {
     get_async_job_status()
-}
-
-pub fn main_get_http_status(url: String) -> Option<String> {
-    get_async_http_status(url)
 }
 
 pub fn main_get_option(key: String) -> String {
@@ -1070,27 +1055,10 @@ pub fn main_set_option(key: String, value: String) -> hbb_common::anyhow::Result
         );
     }
 
-    // If `is_allow_tls_fallback` and https proxy is used, we need to restart rendezvous mediator.
-    // No need to check if https proxy is used, because this option does not change frequently
-    // and restarting mediator is safe even https proxy is not used.
-    let is_allow_tls_fallback = key.eq(keys::OPTION_ALLOW_INSECURE_TLS_FALLBACK);
-    if is_allow_tls_fallback
-        || key.eq("custom-rendezvous-server")
-        || key.eq(keys::OPTION_ALLOW_WEBSOCKET)
-        || key.eq(keys::OPTION_DISABLE_UDP)
-        || key.eq("api-server")
-    {
-        if is_allow_tls_fallback {
-            hbb_common::tls::reset_tls_cache();
-        }
-        set_option(key, value.clone());
-        #[cfg(target_os = "android")]
-        crate::rendezvous_mediator::RendezvousMediator::restart();
-        #[cfg(any(target_os = "android", target_os = "ios"))]
-        crate::common::test_rendezvous_server();
-    } else {
-        set_option(key, value.clone());
+    if key == keys::OPTION_ALLOW_INSECURE_TLS_FALLBACK {
+        hbb_common::tls::reset_tls_cache();
     }
+    set_option(key, value);
     Ok(())
 }
 
@@ -1132,22 +1100,6 @@ pub fn main_set_options(json: String) -> hbb_common::anyhow::Result<()> {
     Ok(())
 }
 
-pub fn main_test_if_valid_server(server: String, test_with_proxy: bool) -> String {
-    test_if_valid_server(server, test_with_proxy)
-}
-
-pub fn main_set_socks(proxy: String, username: String, password: String) {
-    set_socks(proxy, username, password)
-}
-
-pub fn main_get_proxy_status() -> bool {
-    get_proxy_status()
-}
-
-pub fn main_get_socks() -> Vec<String> {
-    get_socks()
-}
-
 pub fn main_get_app_name() -> String {
     get_app_name()
 }
@@ -1158,10 +1110,6 @@ pub fn main_get_app_name_sync() -> SyncReturn<String> {
 
 pub fn main_uri_prefix_sync() -> SyncReturn<String> {
     SyncReturn(crate::get_uri_prefix())
-}
-
-pub fn main_get_license() -> String {
-    get_license()
 }
 
 pub fn main_get_version() -> String {
@@ -1192,10 +1140,7 @@ pub fn main_get_connect_status() -> String {
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
-        let mut state = hbb_common::config::get_online_state();
-        if state > 0 {
-            state = 1;
-        }
+        let state = if crate::lan::direct::port() == 0 { -1 } else { 1 };
         serde_json::json!({ "status_num": state }).to_string()
     }
 }
@@ -1205,40 +1150,9 @@ pub fn main_check_connect_status() {
     start_option_status_sync(); // avoid multi calls
 }
 
-pub fn main_is_using_public_server() -> bool {
-    crate::using_public_server()
-}
 
 pub fn main_discover() {
     discover();
-}
-
-pub fn main_get_api_server() -> String {
-    get_api_server()
-}
-
-pub fn main_deploy_device(token: String, id: String) -> String {
-    #[cfg(target_os = "android")]
-    {
-        let new_id = match id.trim() {
-            "" => None,
-            id => Some(id.to_owned()),
-        };
-        ui_interface::deploy_device(token, new_id).message()
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        let _ = (token, id);
-        "Deployment is not supported on this platform.".to_owned()
-    }
-}
-
-pub fn main_resolve_avatar_url(avatar: String) -> SyncReturn<String> {
-    SyncReturn(resolve_avatar_url(avatar))
-}
-
-pub fn main_http_request(url: String, method: String, body: Option<String>, header: String) {
-    http_request(url, method, body, header)
 }
 
 pub fn main_get_local_option(key: String) -> SyncReturn<String> {
@@ -1674,9 +1588,6 @@ pub fn main_get_user_default_option(key: String) -> SyncReturn<String> {
     SyncReturn(get_user_default_option(key))
 }
 
-pub fn main_handle_relay_id(id: String) -> String {
-    handle_relay_id(&id).to_owned()
-}
 
 pub fn main_is_option_fixed(key: String) -> SyncReturn<bool> {
     SyncReturn(is_option_fixed(&key))
@@ -1825,11 +1736,11 @@ pub fn get_voice_call_input_device(_is_cm: bool) -> String {
 }
 
 pub fn main_get_last_remote_id() -> String {
-    LocalConfig::get_remote_id()
-}
-
-pub fn main_get_software_update_url() {
-    crate::common::check_software_update();
+    let id = LocalConfig::get_remote_id();
+    if !crate::lan::direct::is_endpoint(&id) {
+        return String::new();
+    }
+    id
 }
 
 pub fn main_get_home_dir() -> String {
@@ -1922,42 +1833,6 @@ pub fn main_start_dbus_server() {
             let _ = start_dbus_server();
         });
     }
-}
-
-pub fn main_save_ab(json: String) {
-    if json.len() > 1024 {
-        std::thread::spawn(|| {
-            config::Ab::store(json);
-        });
-    } else {
-        config::Ab::store(json);
-    }
-}
-
-pub fn main_clear_ab() {
-    config::Ab::remove();
-}
-
-pub fn main_load_ab() -> String {
-    serde_json::to_string(&config::Ab::load()).unwrap_or_default()
-}
-
-pub fn main_save_group(json: String) {
-    if json.len() > 1024 {
-        std::thread::spawn(|| {
-            config::Group::store(json);
-        });
-    } else {
-        config::Group::store(json);
-    }
-}
-
-pub fn main_clear_group() {
-    config::Group::remove();
-}
-
-pub fn main_load_group() -> String {
-    serde_json::to_string(&config::Group::load()).unwrap_or_default()
 }
 
 pub fn session_send_pointer(session_id: SessionID, msg: String) {
@@ -2102,51 +1977,6 @@ pub fn session_restart_remote_device(session_id: SessionID) {
     }
 }
 
-pub fn session_get_audit_server_sync(session_id: SessionID, typ: String) -> SyncReturn<String> {
-    let res = if let Some(session) = sessions::get_session_by_session_id(&session_id) {
-        session.get_audit_server(typ)
-    } else {
-        "".to_owned()
-    };
-    SyncReturn(res)
-}
-
-pub fn session_send_note(session_id: SessionID, note: String) {
-    if let Some(session) = sessions::get_session_by_session_id(&session_id) {
-        session.send_note(note)
-    }
-}
-
-pub fn session_get_last_audit_note(session_id: SessionID) -> SyncReturn<String> {
-    if let Some(session) = sessions::get_session_by_session_id(&session_id) {
-        SyncReturn(session.last_audit_note.lock().unwrap().clone())
-    } else {
-        SyncReturn("".to_owned())
-    }
-}
-
-pub fn session_set_audit_guid(session_id: SessionID, guid: String) {
-    if let Some(session) = sessions::get_session_by_session_id(&session_id) {
-        *session.audit_guid.lock().unwrap() = guid;
-    }
-}
-
-pub fn session_get_audit_guid(session_id: SessionID) -> SyncReturn<String> {
-    if let Some(session) = sessions::get_session_by_session_id(&session_id) {
-        SyncReturn(session.audit_guid.lock().unwrap().clone())
-    } else {
-        SyncReturn("".to_owned())
-    }
-}
-
-pub fn session_get_conn_session_id(session_id: SessionID) -> SyncReturn<String> {
-    if let Some(session) = sessions::get_session_by_session_id(&session_id) {
-        SyncReturn(session.lc.read().unwrap().session_id.to_string())
-    } else {
-        SyncReturn("".to_owned())
-    }
-}
-
 pub fn session_alternative_codecs(session_id: SessionID) -> String {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
         let (vp8, av1, h264, h265) = session.alternative_codecs();
@@ -2165,13 +1995,6 @@ pub fn session_change_prefer_codec(session_id: SessionID) {
 
 pub fn session_on_waiting_for_image_dialog_show(session_id: SessionID) {
     super::flutter::session_on_waiting_for_image_dialog_show(session_id);
-}
-
-pub fn session_toggle_virtual_display(session_id: SessionID, index: i32, on: bool) {
-    if let Some(session) = sessions::get_session_by_session_id(&session_id) {
-        session.toggle_virtual_display(index, on);
-        flutter::session_update_virtual_display(&session, index, on);
-    }
 }
 
 pub fn session_printer_response(
@@ -2208,7 +2031,6 @@ pub fn main_stop_service() {
     #[cfg(target_os = "android")]
     {
         config::Config::set_option("stop-service".into(), "Y".into());
-        crate::rendezvous_mediator::RendezvousMediator::restart();
     }
 }
 
@@ -2216,8 +2038,6 @@ pub fn main_start_service() {
     #[cfg(target_os = "android")]
     {
         config::Config::set_option("stop-service".into(), "".into());
-        crate::rendezvous_mediator::reset_needs_deploy_notification();
-        crate::rendezvous_mediator::RendezvousMediator::restart();
     }
 }
 
@@ -2347,6 +2167,13 @@ pub fn main_get_build_date() -> String {
 }
 
 pub fn translate(name: String, locale: String) -> SyncReturn<String> {
+pub fn session_toggle_virtual_display(session_id: SessionID, index: i32, on: bool) {
+    if let Some(session) = sessions::get_session_by_session_id(&session_id) {
+        session.toggle_virtual_display(index, on);
+        flutter::session_update_virtual_display(&session, index, on);
+    }
+}
+
     SyncReturn(crate::client::translate_locale(name, &locale))
 }
 
@@ -2485,20 +2312,6 @@ pub fn install_install_options() -> SyncReturn<String> {
     SyncReturn(install_options())
 }
 
-pub fn main_account_auth(op: String, remember_me: bool) {
-    let id = get_id();
-    let uuid = get_uuid();
-    account_auth(op, id, uuid, remember_me);
-}
-
-pub fn main_account_auth_cancel() {
-    account_auth_cancel()
-}
-
-pub fn main_account_auth_result() -> String {
-    account_auth_result()
-}
-
 pub fn main_on_main_window_close() {
     // may called more than one times
     #[cfg(windows)]
@@ -2572,18 +2385,6 @@ pub fn is_custom_client() -> SyncReturn<bool> {
 
 pub fn is_disable_settings() -> SyncReturn<bool> {
     SyncReturn(config::is_disable_settings())
-}
-
-pub fn is_disable_ab() -> SyncReturn<bool> {
-    SyncReturn(config::is_disable_ab())
-}
-
-pub fn is_disable_account() -> SyncReturn<bool> {
-    SyncReturn(config::is_disable_account())
-}
-
-pub fn is_disable_group_panel() -> SyncReturn<bool> {
-    SyncReturn(LocalConfig::get_option("disable-group-panel") == "Y")
 }
 
 // windows only
@@ -2758,6 +2559,10 @@ pub fn main_get_printer_names() -> SyncReturn<String> {
 }
 
 pub fn main_get_common(key: String) -> String {
+    #[cfg(not(target_os = "ios"))]
+    if key == "lan-addresses" {
+        return crate::lan::direct::local_endpoints();
+    }
     if key == "is-printer-installed" {
         #[cfg(target_os = "windows")]
         {
@@ -2833,16 +2638,6 @@ pub fn main_get_common(key: String) -> String {
 }
 
 pub fn main_get_common_sync(key: String) -> SyncReturn<String> {
-    if let Some(args) = key.strip_prefix("resolve-api-server:") {
-        let response = match serde_json::from_str::<(String, String)>(args) {
-            Ok((api, custom)) => serde_json::json!({"url": crate::get_api_server(api, custom)}),
-            Err(err) => {
-                log::trace!("Invalid API server preview arguments: {err}");
-                serde_json::json!({"error": err.to_string()})
-            }
-        };
-        return SyncReturn(response.to_string());
-    }
     // Metadata verification performs blocking network requests. Keep this key on
     // the asynchronous FFI path to avoid blocking the calling Flutter isolate.
     if key.starts_with("verified-download-url-") {
@@ -3112,8 +2907,6 @@ pub mod server_side {
     pub unsafe extern "system" fn Java_ffi_FFI_startService(_env: JNIEnv, _class: JClass) {
         log::debug!("startService from jvm");
         config::Config::set_option("stop-service".into(), "".into());
-        crate::rendezvous_mediator::reset_needs_deploy_notification();
-        crate::rendezvous_mediator::RendezvousMediator::restart();
     }
 
     #[no_mangle]

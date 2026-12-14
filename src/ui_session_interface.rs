@@ -13,10 +13,9 @@ use base::{config::keys, message_proto::*};
 #[cfg(feature = "flutter")]
 use bytes::Bytes;
 use hbb_common::{
-    allow_err,
-    config::{Config, LocalConfig, PeerConfig},
+    config::PeerConfig,
     get_version_number, log,
-    rendezvous_proto::ConnType,
+    direct_proto::ConnType,
     tokio::{
         self,
         sync::mpsc,
@@ -73,8 +72,6 @@ pub struct Session<T: InvokeUiSession> {
     // Indicate whether the session is reconnected.
     // Used to auto start file transfer after reconnection.
     pub reconnect_count: Arc<AtomicUsize>,
-    pub last_audit_note: Arc<Mutex<String>>,
-    pub audit_guid: Arc<Mutex<String>>,
     // Every cursor shape as the peer sent it, compressed, by the id the UI knows it by. The
     // peer sends a shape once, and a window asks for it whenever it has to draw it again.
     #[cfg(feature = "flutter")]
@@ -448,6 +445,9 @@ impl<T: InvokeUiSession> Session<T> {
         }
     }
 
+    #[cfg(not(feature = "flutter"))]
+    pub fn refresh_video(&self, _display: i32) {
+        self.send(Data::Message(LoginConfigHandler::refresh()));
     pub fn toggle_virtual_display(&self, index: i32, on: bool) {
         let mut misc = Misc::new();
         misc.set_toggle_virtual_display(ToggleVirtualDisplay {
@@ -460,9 +460,6 @@ impl<T: InvokeUiSession> Session<T> {
         self.send(Data::Message(msg_out));
     }
 
-    #[cfg(not(feature = "flutter"))]
-    pub fn refresh_video(&self, _display: i32) {
-        self.send(Data::Message(LoginConfigHandler::refresh()));
     }
 
     pub fn record_screen(&self, start: bool) {
@@ -496,11 +493,10 @@ impl<T: InvokeUiSession> Session<T> {
             self.send(Data::Message(msg));
         }
         if value != "custom"
-            && !self
-                .lc
-                .read()
-                .unwrap()
-                .get_toggle_option(keys::OPTION_FIXED_FPS)
+            && {
+                let login = self.lc.read().unwrap();
+                !login.uses_stream_presets() && !login.get_toggle_option(keys::OPTION_FIXED_FPS)
+            }
         {
             let custom_fps = *self.lc.read().unwrap().custom_fps.lock().unwrap();
             if custom_fps.unwrap_or(30) != 30 {
@@ -580,27 +576,6 @@ impl<T: InvokeUiSession> Session<T> {
         lc.mark_restarting_remote_device();
         let msg = lc.restart_remote_device();
         self.send(Data::Message(msg));
-    }
-
-    pub fn get_audit_server(&self, typ: String) -> String {
-        if LocalConfig::get_option("access_token").is_empty() {
-            return "".to_owned();
-        }
-        crate::get_audit_server(
-            Config::get_option("api-server"),
-            Config::get_option("custom-rendezvous-server"),
-            typ,
-        )
-    }
-
-    pub fn send_note(&self, note: String) {
-        let url = self.get_audit_server("conn".to_string());
-        let id = self.get_id();
-        let session_id = self.lc.read().unwrap().session_id;
-        *self.last_audit_note.lock().unwrap() = note.clone();
-        std::thread::spawn(move || {
-            send_note(url, id, session_id, note);
-        });
     }
 
     #[cfg(not(feature = "flutter"))]
@@ -1313,7 +1288,7 @@ impl<T: InvokeUiSession> Session<T> {
         }
     }
 
-    pub fn reconnect(&self, force_relay: bool) {
+    pub fn reconnect(&self) {
         // 1. If current session is connecting, do not reconnect.
         // 2. If the connection is established, send `Data::Close`.
         // 3. If the connection is disconnected, do nothing.
@@ -1330,16 +1305,6 @@ impl<T: InvokeUiSession> Session<T> {
 
         let cloned = self.clone();
 
-        // override only if true
-        if true == force_relay {
-            let mut lc = self.lc.write().unwrap();
-            lc.force_relay = true;
-            // An explicit retry-via-relay is a decision about this peer, not transport
-            // necessity: Relay-only ICE for this round like any force-always-relay session,
-            // and it is the one kind of relay that belongs in the peer's saved config.
-            lc.policy_relay = true;
-            lc.peer_relay = true;
-        }
         self.lc.write().unwrap().peer_info = None;
         self.reconnect_count.fetch_add(1, Ordering::SeqCst);
         let mut lock = self.thread.lock().unwrap();
@@ -1352,14 +1317,14 @@ impl<T: InvokeUiSession> Session<T> {
 
     #[cfg(not(feature = "flutter"))]
     pub fn get_icon_path(&self, file_type: i32, ext: String) -> String {
-        let mut path = Config::icon_path();
+        let mut path = hbb_common::config::Config::icon_path();
         if file_type == FileType::DirLink as i32 {
             let new_path = path.join("dir_link");
             if !std::fs::metadata(&new_path).is_ok() {
                 #[cfg(windows)]
-                allow_err!(std::os::windows::fs::symlink_file(&path, &new_path));
+                hbb_common::allow_err!(std::os::windows::fs::symlink_file(&path, &new_path));
                 #[cfg(not(windows))]
-                allow_err!(std::os::unix::fs::symlink(&path, &new_path));
+                hbb_common::allow_err!(std::os::unix::fs::symlink(&path, &new_path));
             }
             path = new_path;
         } else if file_type == FileType::File as i32 {
@@ -1369,19 +1334,19 @@ impl<T: InvokeUiSession> Session<T> {
                 path = path.join("file");
             }
             if !std::fs::metadata(&path).is_ok() {
-                allow_err!(std::fs::File::create(&path));
+                hbb_common::allow_err!(std::fs::File::create(&path));
             }
         } else if file_type == FileType::FileLink as i32 {
             let new_path = path.join("file_link");
             if !std::fs::metadata(&new_path).is_ok() {
                 path = path.join("file");
                 if !std::fs::metadata(&path).is_ok() {
-                    allow_err!(std::fs::File::create(&path));
+                    hbb_common::allow_err!(std::fs::File::create(&path));
                 }
                 #[cfg(windows)]
-                allow_err!(std::os::windows::fs::symlink_file(&path, &new_path));
+                hbb_common::allow_err!(std::os::windows::fs::symlink_file(&path, &new_path));
                 #[cfg(not(windows))]
-                allow_err!(std::os::unix::fs::symlink(&path, &new_path));
+                hbb_common::allow_err!(std::os::unix::fs::symlink(&path, &new_path));
             }
             path = new_path;
         } else if file_type == FileType::DirDrive as i32 {
@@ -1804,8 +1769,8 @@ impl<T: InvokeUiSession> Interface for Session<T> {
     fn msgbox(&self, msgtype: &str, title: &str, text: &str, link: &str) {
         let direct = self.lc.read().unwrap().direct;
         let received = self.lc.read().unwrap().received;
-        let retry_for_relay = direct == Some(true) && !received;
-        let retry = check_if_retry(msgtype, title, text, retry_for_relay);
+        let before_first_reply = direct == Some(true) && !received;
+        let retry = check_if_retry(msgtype, title, text, before_first_reply);
         self.ui_handler.msgbox(msgtype, title, text, link, retry);
     }
 
@@ -1861,9 +1826,6 @@ impl<T: InvokeUiSession> Interface for Session<T> {
             );
         }
         self.update_privacy_mode();
-        // Clear audit_guid when connection is established successfully
-        *self.audit_guid.lock().unwrap() = String::new();
-        *self.last_audit_note.lock().unwrap() = String::new();
         // Save recent peers, then push event to flutter. So flutter can refresh peer page.
         self.lc.write().unwrap().handle_peer_info(&pi);
         self.set_peer_info(&pi);
@@ -1981,8 +1943,6 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let (sender, mut receiver) = mpsc::unbounded_channel::<Data>();
     *handler.sender.write().unwrap() = Some(sender.clone());
-    let token = LocalConfig::get_option("access_token");
-    let key = crate::get_key(false).await;
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     if handler.is_port_forward() {
         handler.lc.write().unwrap().port_forward_mux = crate::port_forward::mux_enabled();
@@ -2000,7 +1960,7 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
                 handler.get_option("rdp_password".to_owned()),
             );
             log::info!("Remote rdp port: {}", port);
-            start_one_port_forward(handler, 0, "".to_owned(), port, receiver, &key, &token).await;
+            start_one_port_forward(handler, 0, "".to_owned(), port, receiver).await;
         } else if handler.args.len() == 0 {
             let pfs = handler.lc.read().unwrap().port_forwards.clone();
             let mut queues = HashMap::<i32, mpsc::UnboundedSender<Data>>::new();
@@ -2016,8 +1976,6 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
                         let (sender, receiver) = mpsc::unbounded_channel::<Data>();
                         queues.insert(port, sender);
                         let handler = handler.clone();
-                        let key = key.clone();
-                        let token = token.clone();
                         tokio::spawn(async move {
                             start_one_port_forward(
                                 handler,
@@ -2025,8 +1983,6 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
                                 remote_host,
                                 remote_port,
                                 receiver,
-                                &key,
-                                &token,
                             )
                             .await;
                         });
@@ -2037,9 +1993,6 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
                         }
                     }
                     Some(Data::Close) => {
-                        // Pass the close on before leaving: breaking alone drops the mappings
-                        // with this runtime before they ever see it, so no KCP tunnel could
-                        // tell its peer it is closing (see the wait below).
                         for s in queues.values() {
                             s.send(Data::Close).ok();
                         }
@@ -2069,17 +2022,13 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
                 remote_host,
                 remote_port,
                 receiver,
-                &key,
-                &token,
             )
             .await;
         }
-        // Lets KCP tunnels tell their peers they are closing before this runtime is dropped.
-        crate::port_forward::wait_for_tunnel_close_reasons().await;
         return;
     }
     let mut remote = Remote::new(handler, receiver, sender);
-    remote.io_loop(&key, &token, round).await;
+    remote.io_loop(round).await;
     let _ = remote.sync_jobs_status_to_local().await;
 }
 
@@ -2090,8 +2039,6 @@ async fn start_one_port_forward<T: InvokeUiSession>(
     remote_host: String,
     remote_port: i32,
     receiver: mpsc::UnboundedReceiver<Data>,
-    key: &str,
-    token: &str,
 ) {
     if let Err(err) = crate::port_forward::listen(
         handler.get_id(),
@@ -2099,8 +2046,6 @@ async fn start_one_port_forward<T: InvokeUiSession>(
         port,
         handler.clone(),
         receiver,
-        key,
-        token,
         handler.lc.clone(),
         remote_host,
         remote_port,
@@ -2110,10 +2055,4 @@ async fn start_one_port_forward<T: InvokeUiSession>(
         handler.on_error(&format!("Failed to listen on {}: {}", port, err));
     }
     log::info!("port forward (:{}) exit", port);
-}
-
-#[tokio::main(flavor = "current_thread")]
-async fn send_note(url: String, id: String, sid: u64, note: String) {
-    let body = serde_json::json!({ "id": id, "session_id": sid, "note": note });
-    allow_err!(crate::post_request(url, body.to_string(), "").await);
 }

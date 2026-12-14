@@ -37,7 +37,7 @@ pub extern "system" fn Java_ffi_FFI_setDocumentLogsEnabled(
 pub fn initialize() {
     static INIT: Once = Once::new();
     INIT.call_once(|| {
-        let result = Logger::try_with_env_or_str("debug,reqwest=warn,hyper_util=warn,rustls=warn,webrtc-sctp=warn,webrtc=warn,webrtc_ice::agent::agent_internal=error,webrtc::peer_connection=error")
+        let result = Logger::try_with_env_or_str("debug,reqwest=warn,hyper_util=warn,rustls=warn")
             .and_then(|logger| {
                 let default_writer = FileLogWriter::builder(FileSpec::default().directory(Config::log_path()))
                     .format(opt_format)

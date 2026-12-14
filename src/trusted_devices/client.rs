@@ -3,7 +3,7 @@ use base::message_proto::{login_response, message, LoginResponse, Message};
 use hbb_common::{
     anyhow::anyhow,
     bail,
-    config::{Config, PeerConfig, PeerInfoSerde},
+    config::{PeerConfig, PeerInfoSerde},
     password_security::symmetric_crypt,
     tokio, ResultType,
 };
@@ -61,13 +61,7 @@ impl Session {
         let Some(key) = key.filter(|_| secured) else {
             return Ok(Self::default());
         };
-        let mut servers = login
-            .other_server
-            .as_ref()
-            .map(|(_, server, _)| vec![server.clone()])
-            .unwrap_or_else(Config::get_rendezvous_servers);
-        servers.sort();
-        let namespace = serde_json::to_string(&servers)?;
+        let namespace = login.get_id().to_owned();
         let credentials = Credentials::new(login.get_id().to_owned(), namespace, key)?;
         Ok(Self {
             credentials: Some(credentials),

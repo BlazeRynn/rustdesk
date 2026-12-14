@@ -15,7 +15,7 @@ use sciter::{
 };
 
 use hbb_common::{
-    allow_err, log, rendezvous_proto::ConnType,
+    allow_err, log, direct_proto::ConnType,
 };
 use base::{
     fs::TransferJobMeta, message_proto::*,
@@ -474,7 +474,7 @@ impl sciter::EventHandler for SciterSession {
                     let site = AssetPtr::adopt(ptr as *mut video_destination);
                     log::debug!("[video] start video");
                     *VIDEO.lock().unwrap() = Some(site);
-                    self.reconnect(false);
+                    self.reconnect();
                 }
             }
             BEHAVIOR_EVENTS::VIDEO_INITIALIZED => {
@@ -501,8 +501,6 @@ impl sciter::EventHandler for SciterSession {
     }
 
     sciter::dispatch_script_call! {
-        fn get_audit_server(String);
-        fn send_note(String);
         fn is_xfce();
         fn get_id();
         fn get_default_pi();
@@ -528,7 +526,7 @@ impl sciter::EventHandler for SciterSession {
         fn transfer_file();
         fn tunnel();
         fn lock_screen();
-        fn reconnect(bool);
+        fn reconnect();
         fn get_chatbox();
         fn get_icon();
         fn get_home_dir();
@@ -595,7 +593,6 @@ impl sciter::EventHandler for SciterSession {
 
 impl SciterSession {
     pub fn new(cmd: String, id: String, password: String, args: Vec<String>) -> Self {
-        let force_relay = args.contains(&"--relay".to_string());
         let session: Session<SciterHandler> = Session {
             password: password.clone(),
             args,
@@ -622,7 +619,7 @@ impl SciterSession {
             .lc
             .write()
             .unwrap()
-            .initialize(id, conn_type, None, force_relay, None, None, None, "");
+            .initialize(id, conn_type, None, None, None, "");
 
         Self(session)
     }
