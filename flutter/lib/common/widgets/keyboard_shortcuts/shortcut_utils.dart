@@ -19,6 +19,7 @@ List<Map<String, dynamic>> shortcutBindingMapsFrom(dynamic rawBindings) {
     if (raw is! Map) continue;
     final mods = raw['mods'];
     if (raw['action'] is! String ||
+        raw['action'] == 'plug_out_all_virtual_displays' ||
         raw['key'] is! String ||
         mods is! List ||
         mods.any((mod) =>

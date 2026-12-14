@@ -147,9 +147,7 @@ class RustdeskImpl {
       required bool isRdp,
       required bool isTerminal,
       required String switchUuid,
-      required bool forceRelay,
       required String password,
-      required bool isSharedPassword,
       String? connToken,
       required String loginMethod,
       dynamic hint}) {
@@ -158,7 +156,6 @@ class RustdeskImpl {
       jsonEncode({
         'id': id,
         'password': password,
-        'is_shared_password': isSharedPassword,
         'login_method': loginMethod,
         'isFileTransfer': isFileTransfer,
         'isViewCamera': isViewCamera,
@@ -255,7 +252,7 @@ class RustdeskImpl {
   }
 
   Future<void> sessionReconnect(
-      {required UuidValue sessionId, required bool forceRelay, dynamic hint}) {
+      {required UuidValue sessionId, dynamic hint}) {
     return Future(() => js.context.callMethod('setByName', ['reconnect']));
   }
 
@@ -808,9 +805,6 @@ class RustdeskImpl {
     });
   }
 
-  Future<void> mainChangeId({required String newId, dynamic hint}) {
-    throw UnimplementedError("mainChangeId");
-  }
 
   Future<String> mainGetAsyncStatus({dynamic hint}) {
     throw UnimplementedError("mainGetAsyncStatus");
@@ -851,23 +845,8 @@ class RustdeskImpl {
     return Future(() => js.context.callMethod('setByName', ['options', json]));
   }
 
-  Future<String> mainTestIfValidServer(
-      {required String server, required bool testWithProxy, dynamic hint}) {
-    // TODO: implement
-    return Future.value('');
-  }
 
-  Future<void> mainSetSocks(
-      {required String proxy,
-      required String username,
-      required String password,
-      dynamic hint}) {
-    throw UnimplementedError("mainSetSocks");
-  }
 
-  Future<List<String>> mainGetSocks({dynamic hint}) {
-    throw UnimplementedError("mainGetSocks");
-  }
 
   Future<String> mainGetAppName({dynamic hint}) {
     return Future.value(mainGetAppNameSync(hint: hint));
@@ -881,10 +860,6 @@ class RustdeskImpl {
     throw UnimplementedError("mainUriPrefixSync");
   }
 
-  Future<String> mainGetLicense({dynamic hint}) {
-    // TODO: implement
-    return Future(() => '');
-  }
 
   Future<String> mainGetVersion({dynamic hint}) {
     return Future(() => js.context.callMethod('getByName', ['version']));
@@ -926,45 +901,15 @@ class RustdeskImpl {
     throw UnimplementedError("mainCheckConnectStatus");
   }
 
-  Future<bool> mainIsUsingPublicServer({dynamic hint}) {
-    return Future(() =>
-        js.context.callMethod('getByName', ["is_using_public_server"]) ==
-        'true');
-  }
 
   Future<void> mainDiscover({dynamic hint}) {
     throw UnimplementedError("mainDiscover");
   }
 
-  Future<String> mainGetApiServer({dynamic hint}) {
-    return Future(() => js.context.callMethod('getByName', ['api_server']));
-  }
 
-  Future<void> mainPostRequest(
-      {required String url,
-      required String body,
-      required String header,
-      dynamic hint}) {
-    throw UnimplementedError("mainPostRequest");
-  }
 
-  Future<bool> mainGetProxyStatus({dynamic hint}) {
-    return Future(() => false);
-  }
 
-  Future<void> mainHttpRequest({
-    required String url,
-    required String method,
-    String? body,
-    required String header,
-    dynamic hint,
-  }) {
-    throw UnimplementedError("mainHttpRequest");
-  }
 
-  Future<String?> mainGetHttpStatus({required String url, dynamic hint}) {
-    throw UnimplementedError("mainGetHttpStatus");
-  }
 
   String mainGetLocalOption({required String key, dynamic hint}) {
     final v = js.context.callMethod('getByName', ['option:local', key]);
@@ -1174,13 +1119,6 @@ class RustdeskImpl {
     return js.context.callMethod('getByName', ['option:user:default', key]);
   }
 
-  Future<String> mainHandleRelayId({required String id, dynamic hint}) {
-    var newId = id;
-    if (id.endsWith("\\r") || id.endsWith("/r")) {
-      newId = id.substring(0, id.length - 2);
-    }
-    return Future.value(newId);
-  }
 
   String mainGetMainDisplay({dynamic hint}) {
     return js.context.callMethod('getByName', ['main_display']);
@@ -1231,9 +1169,6 @@ class RustdeskImpl {
     return Future(() => mainGetLocalOption(key: 'last_remote_id'));
   }
 
-  Future<void> mainGetSoftwareUpdateUrl({dynamic hint}) {
-    throw UnimplementedError("mainGetSoftwareUpdateUrl");
-  }
 
   Future<String> mainGetHomeDir({dynamic hint}) {
     return Future.value('');
@@ -1317,55 +1252,6 @@ class RustdeskImpl {
     throw UnimplementedError("mainStartDbusServer");
   }
 
-  Future<void> mainSaveAb({required String json, dynamic hint}) {
-    return Future(() => js.context.callMethod('setByName', ['save_ab', json]));
-  }
-
-  Future<void> mainClearAb({dynamic hint}) {
-    return Future(() => js.context.callMethod('setByName', ['clear_ab']));
-  }
-
-  Future<String> mainLoadAb({dynamic hint}) {
-    Completer<String> completer = Completer();
-    Future<String> timeoutFuture = completer.future.timeout(
-      Duration(seconds: 2),
-      onTimeout: () {
-        completer.completeError(TimeoutException('Load ab timed out'));
-        return 'Timeout';
-      },
-    );
-    js.context["onLoadAbFinished"] = (String s) {
-      completer.complete(s);
-    };
-    js.context.callMethod('setByName', ['load_ab']);
-    return timeoutFuture;
-  }
-
-  Future<void> mainSaveGroup({required String json, dynamic hint}) {
-    return Future(
-        () => js.context.callMethod('setByName', ['save_group', json]));
-  }
-
-  Future<void> mainClearGroup({dynamic hint}) {
-    return Future(() => js.context.callMethod('setByName', ['clear_group']));
-  }
-
-  Future<String> mainLoadGroup({dynamic hint}) {
-    Completer<String> completer = Completer();
-    Future<String> timeoutFuture = completer.future.timeout(
-      Duration(seconds: 2),
-      onTimeout: () {
-        completer.completeError(TimeoutException('Load group timed out'));
-        return 'Timeout';
-      },
-    );
-    js.context["onLoadGroupFinished"] = (String s) {
-      completer.complete(s);
-    };
-    js.context.callMethod('setByName', ['load_group']);
-    return timeoutFuture;
-  }
-
   Future<void> sessionSendPointer(
       {required UuidValue sessionId, required String msg, dynamic hint}) {
     throw UnimplementedError("sessionSendPointer");
@@ -1382,16 +1268,7 @@ class RustdeskImpl {
     return Future(() => js.context.callMethod('setByName', ['restart']));
   }
 
-  String sessionGetAuditServerSync(
-      {required UuidValue sessionId, required String typ, dynamic hint}) {
-    return js.context.callMethod('getByName', ['audit_server', typ]);
-  }
 
-  Future<void> sessionSendNote(
-      {required UuidValue sessionId, required String note, dynamic hint}) {
-    return Future(
-        () => js.context.callMethod('setByName', ['send_note', note]));
-  }
 
   Future<String> sessionAlternativeCodecs(
       {required UuidValue sessionId, dynamic hint}) {
@@ -1408,17 +1285,6 @@ class RustdeskImpl {
   Future<void> sessionOnWaitingForImageDialogShow(
       {required UuidValue sessionId, dynamic hint}) {
     return Future.value();
-  }
-
-  Future<void> sessionToggleVirtualDisplay(
-      {required UuidValue sessionId,
-      required int index,
-      required bool on,
-      dynamic hint}) {
-    return Future(() => js.context.callMethod('setByName', [
-          'toggle_virtual_display',
-          jsonEncode({'index': index, 'on': on})
-        ]));
   }
 
   Future<void> mainSetHomeDir({required String home, dynamic hint}) {
@@ -1639,26 +1505,8 @@ class RustdeskImpl {
     throw UnimplementedError("installInstallPath");
   }
 
-  Future<void> mainAccountAuth(
-      {required String op, required bool rememberMe, dynamic hint}) {
-    // Safari only allows auth popups while handling the original user gesture.
-    // Use Future.sync so the JS call runs synchronously (pre-opening the OIDC
-    // window) while any interop error still surfaces as a Future error.
-    return Future.sync(() => js.context.callMethod('setByName', [
-          'account_auth',
-          jsonEncode({'op': op, 'remember': rememberMe})
-        ]));
-  }
 
-  Future<void> mainAccountAuthCancel({dynamic hint}) {
-    return Future(
-        () => js.context.callMethod('setByName', ['account_auth_cancel']));
-  }
 
-  Future<String> mainAccountAuthResult({dynamic hint}) {
-    return Future(
-        () => js.context.callMethod('getByName', ['account_auth_result']));
-  }
 
   Future<void> mainOnMainWindowClose({dynamic hint}) {
     throw UnimplementedError("mainOnMainWindowClose");
@@ -1718,21 +1566,6 @@ class RustdeskImpl {
   bool isDisableSettings({dynamic hint}) {
     // Checks HARD_SETTINGS["disable-settings"] == "Y"
     return mainGetHardOption(key: "disable-settings", hint: hint) == "Y";
-  }
-
-  bool isDisableAb({dynamic hint}) {
-    // Checks HARD_SETTINGS["disable-ab"] == "Y"
-    return mainGetHardOption(key: "disable-ab", hint: hint) == "Y";
-  }
-
-  bool isDisableGroupPanel({dynamic hint}) {
-    // Checks LocalConfig::get_option("disable-group-panel") == "Y"
-    return mainGetLocalOption(key: "disable-group-panel", hint: hint) == "Y";
-  }
-
-  bool isDisableAccount({dynamic hint}) {
-    // Checks HARD_SETTINGS["disable-account"] == "Y"
-    return mainGetHardOption(key: "disable-account", hint: hint) == "Y";
   }
 
   bool isDisableInstallation({dynamic hint}) {
@@ -1932,11 +1765,6 @@ class RustdeskImpl {
   }
 
   String mainGetCommonSync({required String key, dynamic hint}) {
-    const prefix = 'resolve-api-server:';
-    if (key.startsWith(prefix)) {
-      return js.context
-          .callMethod('getByName', ['api_server', key.substring(prefix.length)]);
-    }
     throw UnimplementedError("mainGetCommonSync");
   }
 
@@ -2044,28 +1872,14 @@ class RustdeskImpl {
         ['option:session', 'edge-scroll-edge-thickness', value.toString()]));
   }
 
-  String sessionGetConnSessionId({required UuidValue sessionId, dynamic hint}) {
-    return js.context.callMethod('getByName', ['conn_session_id']);
-  }
 
   bool willSessionCloseCloseSession(
       {required UuidValue sessionId, dynamic hint}) {
     return true;
   }
 
-  String sessionGetLastAuditNote({required UuidValue sessionId, dynamic hint}) {
-    return js.context.callMethod('getByName', ['last_audit_note']);
-  }
 
-  Future<void> sessionSetAuditGuid(
-      {required UuidValue sessionId, required String guid, dynamic hint}) {
-    return Future(
-        () => js.context.callMethod('setByName', ['audit_guid', guid]));
-  }
 
-  String sessionGetAuditGuid({required UuidValue sessionId, dynamic hint}) {
-    return js.context.callMethod('getByName', ['audit_guid']);
-  }
 
   bool mainSetCursorPosition({required int x, required int y, dynamic hint}) {
     return false;
@@ -2081,16 +1895,7 @@ class RustdeskImpl {
     return false;
   }
 
-  String mainResolveAvatarUrl({required String avatar, dynamic hint}) {
-    return js.context.callMethod(
-            'getByName', ['resolve_avatar_url', avatar])?.toString() ??
-        avatar;
-  }
 
-  Future<String> mainDeployDevice(
-      {required String token, required String id, dynamic hint}) {
-    throw UnimplementedError("mainDeployDevice");
-  }
 
   void dispose() {}
 }

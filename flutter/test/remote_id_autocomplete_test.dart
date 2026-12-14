@@ -13,16 +13,20 @@ class _OutgoingClient extends Fake implements RustdeskImpl {
   @override
   bool isOutgoingOnly({dynamic hint}) => true;
   @override
-  bool isDisableAb({dynamic hint}) => true;
+  Future<void> mainLoadFavPeers({dynamic hint}) async {}
   @override
-  bool isDisableGroupPanel({dynamic hint}) => true;
+  Future<void> mainDiscover({dynamic hint}) async {}
+  @override
+  Future<void> queryOnlines({required List<String> ids, dynamic hint}) async {}
+  @override
+  String mainGetBuildinOption({required String key, dynamic hint}) => '';
   @override
   bool mainIsOptionFixed({required String key, dynamic hint}) => false;
   @override
   String mainGetLocalOption({required String key, dynamic hint}) => '';
   @override
   String getLocalFlutterOption({required String k, dynamic hint}) =>
-      k == kOptionPeerTabVisible ? '[false,false,false,false,false]' : '';
+      k == kOptionPeerTabVisible ? '[false,false,false]' : '';
   @override
   Future<void> setLocalFlutterOption(
       {required String k, required String v, dynamic hint}) async {}
@@ -39,6 +43,13 @@ class _OutgoingClient extends Fake implements RustdeskImpl {
 }
 
 void main() {
+  test('turning off direct access persists an explicit opt-out', () {
+    isTest = true;
+    platformFFI.setBindingForTesting(_OutgoingClient());
+    expect(bool2option(kOptionDirectServer, false), 'N');
+    expect(bool2option(kOptionDirectServer, true), 'Y');
+  });
+
   testWidgets('refreshing recent peers keeps the remote ID caret',
       (tester) async {
     isTest = true;
@@ -62,5 +73,7 @@ void main() {
 
     expect(tester.widget<TextField>(field).controller!.selection,
         const TextSelection.collapsed(offset: 3));
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(seconds: 1));
   }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
 }

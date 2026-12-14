@@ -44,8 +44,6 @@ dependencies:
   draggable_float_widget: ^0.1.0
   settings_ui: ^2.0.2
   flutter_breadcrumb: ^1.0.1
-  http: ^1.1.0
-  qr_code_scanner: ^1.0.0
   zxing2: ^0.2.0
   image_picker: ^1.1.2
   image: ^4.0.17
@@ -168,12 +166,6 @@ flutter:
     - family: PeerSearchbar
       fonts:
         - asset: assets/peer_searchbar.ttf
-    - family: AddressBook
-      fonts:
-        - asset: assets/address_book.ttf
-    - family: DeviceGroup
-      fonts:
-        - asset: assets/device_group.ttf
     - family: More
       fonts:
         - asset: assets/more.ttf

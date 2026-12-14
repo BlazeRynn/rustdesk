@@ -5,7 +5,6 @@ import 'package:dynamic_layouts/dynamic_layouts.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/consts.dart';
-import 'package:flutter_hbb/models/ab_model.dart';
 import 'package:flutter_hbb/models/peer_tab_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:get/get.dart';
@@ -16,6 +15,7 @@ import 'package:window_manager/window_manager.dart';
 import '../../common.dart';
 import '../../models/peer_model.dart';
 import '../../models/platform_model.dart';
+import '../../desktop/widgets/direct_home.dart';
 import 'peer_card.dart';
 
 typedef PeerFilter = bool Function(Peer peer);
@@ -39,16 +39,12 @@ class LoadEvent {
   static const String recent = 'load_recent_peers';
   static const String favorite = 'load_fav_peers';
   static const String lan = 'load_lan_peers';
-  static const String addressBook = 'load_address_book_peers';
-  static const String group = 'load_group_peers';
 }
 
 class PeersModelName {
   static const String recent = 'recent peer';
   static const String favorite = 'fav peer';
   static const String lan = 'discovered peer';
-  static const String addressBook = 'address book peer';
-  static const String group = 'group peer';
 }
 
 /// for peer search text, global obs value
@@ -66,6 +62,15 @@ RxList<RxString> get obslist => [peerSearchText, peerSort].obs;
 
 final peerSearchTextController =
     TextEditingController(text: peerSearchText.value);
+
+void refreshDesktopPeers() {
+  bind.mainLoadRecentPeers();
+  bind.mainLoadFavPeers();
+  if (gFFI.peerTabModel.isEnabled[PeerTabIndex.lan.index]) {
+    bind.mainLoadLanPeers();
+    bind.mainDiscover();
+  }
+}
 
 class _PeersView extends StatefulWidget {
   final Peers peers;
@@ -88,12 +93,10 @@ class _PeersView extends StatefulWidget {
 /// State for the peer widget.
 class _PeersViewState extends State<_PeersView>
     with WindowListener, WidgetsBindingObserver {
-  static const int _maxQueryCount = 3;
   final HashMap<String, String> _emptyMessages = HashMap.from({
     LoadEvent.recent: 'empty_recent_tip',
     LoadEvent.favorite: 'empty_favorite_tip',
     LoadEvent.lan: 'empty_lan_tip',
-    LoadEvent.addressBook: 'empty_address_book_tip',
   });
   final space = (isDesktop || isWebDesktop) ? 12.0 : 8.0;
   final _curPeers = <String>{};
@@ -101,7 +104,6 @@ class _PeersViewState extends State<_PeersView>
   var _lastQueryPeers = <String>{};
   var _lastQueryTime = DateTime.now();
   var _lastWindowRestoreTime = DateTime.now();
-  var _queryCount = 0;
   var _exit = false;
   bool _isActive = true;
 
@@ -111,11 +113,15 @@ class _PeersViewState extends State<_PeersView>
     _startCheckOnlines();
   }
 
+  bool get _flatDesktop =>
+      isWindows && widget.peerTabIndex == PeerTabIndex.recent;
+
   @override
   void initState() {
     windowManager.addListener(this);
     WidgetsBinding.instance.addObserver(this);
     super.initState();
+    if (_flatDesktop) refreshDesktopPeers();
   }
 
   @override
@@ -128,7 +134,6 @@ class _PeersViewState extends State<_PeersView>
 
   @override
   void onWindowFocus() {
-    _queryCount = 0;
     _isActive = true;
   }
 
@@ -144,7 +149,6 @@ class _PeersViewState extends State<_PeersView>
             const Duration(milliseconds: 300)) {
       return;
     }
-    _queryCount = _maxQueryCount;
     _isActive = false;
   }
 
@@ -153,7 +157,6 @@ class _PeersViewState extends State<_PeersView>
     // Window restore (on MacOS and Linux) also triggers `onWindowFocus()`.
     // But on Windows, it triggers `onWindowBlur()`, maybe it's a bug of the window manager.
     if (!isWindows) return;
-    _queryCount = 0;
     _isActive = true;
     _lastWindowRestoreTime = DateTime.now();
   }
@@ -171,7 +174,6 @@ class _PeersViewState extends State<_PeersView>
     if (isDesktop || isWebDesktop) return;
     if (state == AppLifecycleState.resumed) {
       _isActive = true;
-      _queryCount = 0;
     } else if (state == AppLifecycleState.inactive) {
       _isActive = false;
     }
@@ -179,6 +181,23 @@ class _PeersViewState extends State<_PeersView>
 
   @override
   Widget build(BuildContext context) {
+    if (_flatDesktop) {
+      final recent = gFFI.recentPeersModel;
+      final favorites = gFFI.favoritePeersModel;
+      final lan = gFFI.lanPeersModel;
+      return ListenableBuilder(
+        listenable: Listenable.merge([recent, favorites, lan]),
+        builder: (context, _) => _buildPeersView(
+          mergePeers(
+            recentPeers: recent.peers,
+            favoritePeers: favorites.peers,
+            lanPeers: gFFI.peerTabModel.isEnabled[PeerTabIndex.lan.index]
+                ? lan.peers
+                : const [],
+          ),
+        ),
+      );
+    }
     // We should avoid too many rebuilds. MacOS(m1, 14.6.1) on Flutter 3.19.6.
     // Continuous rebuilds of `ChangeNotifierProvider` will cause memory leak.
     // Simple demo can reproduce this issue.
@@ -209,7 +228,7 @@ class _PeersViewState extends State<_PeersView>
             ),
           );
         } else {
-          return _buildPeersView(peers);
+          return _buildPeersView(peers.peers);
         }
       }),
     );
@@ -228,14 +247,15 @@ class _PeersViewState extends State<_PeersView>
   String _cardId(String id) => widget.peers.name + id;
   String _peerId(String cardId) => cardId.replaceAll(widget.peers.name, '');
 
-  Widget _buildPeersView(Peers peers) {
-    final updateEvent = peers.event;
+  Widget _buildPeersView(List<Peer> items) {
+    final updateEvent = widget.peers.event;
     final body = ObxValue<RxList>((filters) {
       return FutureBuilder<List<Peer>>(
         builder: (context, snapshot) {
           if (snapshot.hasData) {
             var peers = snapshot.data!;
-            if (peers.length > 1000) peers = peers.sublist(0, 1000);
+            if (!_flatDesktop && peers.length > 1000)
+              peers = peers.sublist(0, 1000);
             gFFI.peerTabModel.setCurrentTabCachedPeers(peers);
             buildOnePeer(Peer peer, bool isPortrait) {
               final visibilityChild = VisibilityDetector(
@@ -243,6 +263,7 @@ class _PeersViewState extends State<_PeersView>
                 onVisibilityChanged: onVisibilityChanged,
                 child: widget.peerCardBuilder(peer),
               );
+              if (_flatDesktop) return visibilityChild;
               // `Provider.of<PeerTabModel>(context)` will causes infinete loop.
               // Because `gFFI.peerTabModel.setCurrentTabCachedPeers(peers)` will trigger `notifyListeners()`.
               //
@@ -258,6 +279,19 @@ class _PeersViewState extends State<_PeersView>
                           : SizedBox(
                               width: 220, height: 42, child: visibilityChild))
                   : Container(child: visibilityChild);
+            }
+
+            if (_flatDesktop) {
+              if (peers.isEmpty) {
+                return Center(
+                    child: Text(translate('Empty'),
+                        style: TextStyle(color: Theme.of(context).hintColor)));
+              }
+              return DeviceGrid(
+                count: peers.length,
+                itemBuilder: (context, index) =>
+                    buildOnePeer(peers[index], false),
+              );
             }
 
             // We should avoid too many rebuilds. Win10(Some machines) on Flutter 3.19.6.
@@ -291,7 +325,7 @@ class _PeersViewState extends State<_PeersView>
                           return buildOnePeer(peers[index], false);
                         }));
 
-            if (updateEvent == UpdateEvent.load) {
+            if (!_flatDesktop && updateEvent == UpdateEvent.load) {
               _curPeers.clear();
               _curPeers.addAll(peers.map((e) => e.id));
               _queryOnlines(true);
@@ -303,21 +337,17 @@ class _PeersViewState extends State<_PeersView>
             );
           }
         },
-        future: matchPeers(filters[0].value, filters[1].value, peers.peers),
+        future: matchPeers(filters[0].value, filters[1].value, items),
       );
     }, obslist);
 
     return body;
   }
 
-  var _queryInterval = const Duration(seconds: 20);
+  final _queryInterval = const Duration(seconds: 6);
 
   void _startCheckOnlines() {
     () async {
-      final p = await bind.mainIsUsingPublicServer();
-      if (!p) {
-        _queryInterval = const Duration(seconds: 6);
-      }
       while (!_exit) {
         final now = DateTime.now();
         if (!setEquals(_curPeers, _lastQueryPeers)) {
@@ -330,12 +360,11 @@ class _PeersViewState extends State<_PeersView>
           final skipIfMobile =
               (isAndroid || isIOS) && !stateGlobal.isInMainPage;
           final skipIfNotActive = skipIfIsWeb || skipIfMobile || !_isActive;
-          if (!skipIfNotActive && (_queryCount < _maxQueryCount || !p)) {
+          if (!skipIfNotActive) {
             if (now.difference(_lastQueryTime) >= _queryInterval) {
               if (_curPeers.isNotEmpty) {
                 bind.queryOnlines(ids: _curPeers.toList(growable: false));
                 _lastQueryTime = DateTime.now();
-                _queryCount += 1;
               }
             }
           }
@@ -348,7 +377,6 @@ class _PeersViewState extends State<_PeersView>
   _queryOnlines(bool isLoadEvent) {
     if (_curPeers.isNotEmpty) {
       bind.queryOnlines(ids: _curPeers.toList(growable: false));
-      _queryCount = 0;
     }
     _lastQueryPeers = {..._curPeers};
     if (isLoadEvent) {
@@ -435,12 +463,6 @@ abstract class BasePeersView extends StatelessWidget {
       case PeerTabIndex.lan:
         peers = gFFI.lanPeersModel;
         break;
-      case PeerTabIndex.ab:
-        peers = gFFI.abModel.peersModel;
-        break;
-      case PeerTabIndex.group:
-        peers = gFFI.groupModel.peersModel;
-        break;
     }
     return _PeersView(
         peers: peers,
@@ -465,7 +487,7 @@ class RecentPeersView extends BasePeersView {
   @override
   Widget build(BuildContext context) {
     final widget = super.build(context);
-    bind.mainLoadRecentPeers();
+    if (!isWindows) bind.mainLoadRecentPeers();
     return widget;
   }
 }
@@ -508,91 +530,5 @@ class DiscoveredPeersView extends BasePeersView {
     bind.mainLoadLanPeers();
     bind.mainDiscover();
     return widget;
-  }
-}
-
-class AddressBookPeersView extends BasePeersView {
-  AddressBookPeersView(
-      {Key? key, EdgeInsets? menuPadding, ScrollController? scrollController})
-      : super(
-          key: key,
-          peerTabIndex: PeerTabIndex.ab,
-          peerFilter: (Peer peer) =>
-              _hitTag(gFFI.abModel.selectedTags, peer.tags),
-          peerCardBuilder: (Peer peer) => AddressBookPeerCard(
-            peer: peer,
-            menuPadding: menuPadding,
-          ),
-        );
-
-  static bool _hitTag(List<dynamic> selectedTags, List<dynamic> idents) {
-    if (selectedTags.isEmpty) {
-      return true;
-    }
-    // The result of a no-tag union with normal tags, still allows normal tags to perform union or intersection operations.
-    final selectedNormalTags =
-        selectedTags.where((tag) => tag != kUntagged).toList();
-    if (selectedTags.contains(kUntagged)) {
-      if (idents.isEmpty) return true;
-      if (selectedNormalTags.isEmpty) return false;
-    }
-    if (gFFI.abModel.filterByIntersection.value) {
-      for (final tag in selectedNormalTags) {
-        if (!idents.contains(tag)) {
-          return false;
-        }
-      }
-      return true;
-    } else {
-      for (final tag in selectedNormalTags) {
-        if (idents.contains(tag)) {
-          return true;
-        }
-      }
-      return false;
-    }
-  }
-}
-
-class MyGroupPeerView extends BasePeersView {
-  MyGroupPeerView(
-      {Key? key, EdgeInsets? menuPadding, ScrollController? scrollController})
-      : super(
-          key: key,
-          peerTabIndex: PeerTabIndex.group,
-          peerFilter: filter,
-          peerCardBuilder: (Peer peer) => MyGroupPeerCard(
-            peer: peer,
-            menuPadding: menuPadding,
-          ),
-        );
-
-  static bool filter(Peer peer) {
-    final model = gFFI.groupModel;
-    if (model.searchAccessibleItemNameText.isNotEmpty) {
-      final text = model.searchAccessibleItemNameText.value.toLowerCase();
-      final searchPeersOfUser = model.users.any((user) =>
-          user.name == peer.loginName &&
-          (user.name.toLowerCase().contains(text) ||
-              user.displayNameOrName.toLowerCase().contains(text)));
-      final searchPeersOfDeviceGroup =
-          peer.device_group_name.toLowerCase().contains(text) &&
-              model.deviceGroups.any((g) => g.name == peer.device_group_name);
-      if (!searchPeersOfUser && !searchPeersOfDeviceGroup) {
-        return false;
-      }
-    }
-    if (model.selectedAccessibleItemName.isNotEmpty) {
-      if (model.isSelectedDeviceGroup.value) {
-        if (model.selectedAccessibleItemName.value != peer.device_group_name) {
-          return false;
-        }
-      } else {
-        if (model.selectedAccessibleItemName.value != peer.loginName) {
-          return false;
-        }
-      }
-    }
-    return true;
   }
 }

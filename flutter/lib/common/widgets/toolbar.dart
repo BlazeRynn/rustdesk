@@ -6,13 +6,11 @@ import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/common/widgets/dialog.dart';
-import 'package:flutter_hbb/common/widgets/login.dart';
 import 'package:flutter_hbb/consts.dart';
-import 'package:flutter_hbb/desktop/widgets/remote_toolbar.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/shortcut_model.dart';
-import 'package:flutter_hbb/utils/multi_window_manager.dart';
+import 'package:flutter_hbb/models/stream_quality.dart';
 import 'package:get/get.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -122,7 +120,7 @@ const _kToolbarImageQualityActionIds = <String>[
   kShortcutActionImageQualityLow,
 ];
 
-const _kToolbarCodecActionIds = <String>[
+const kToolbarCodecActionIds = <String>[
   kShortcutActionCodecAuto,
   kShortcutActionCodecVp8,
   kShortcutActionCodecVp9,
@@ -624,29 +622,6 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
       );
     }
   }
-  // note
-  if (isDefaultConn && !bind.isDisableAccount()) {
-    v.add(
-      TTextMenu(
-          child: Text(translate('Note')),
-          onPressed: () async {
-            bool isLogin =
-                bind.mainGetLocalOption(key: 'access_token').isNotEmpty;
-            if (!isLogin) {
-              final res = await loginDialog();
-              if (res != true) return;
-              // Desktop: send message to main window to refresh login status
-              // Web: login is required before connection, so no need to refresh
-              // Mobile: same isolate, no need to send message
-              if (isDesktop) {
-                rustDeskWinManager.call(
-                    WindowType.Main, kWindowRefreshCurrentUser, "");
-              }
-            }
-            showAuditDialog(ffi);
-          }),
-    );
-  }
   // divider
   if (isDefaultConn && (isDesktop || isWebDesktop)) {
     v.add(TTextMenu(child: Offstage(), onPressed: () {}, divider: true));
@@ -849,6 +824,48 @@ Future<List<TRadioMenu<String>>> toolbarViewStyle(
   ], ownedActionIds: _kToolbarViewStyleActionIds);
 }
 
+bool usesStreamPresets(FFI ffi) =>
+    isWindows && ffi.connType == ConnType.defaultConn;
+
+Future<List<TRadioMenu<StreamQuality>>> toolbarStreamQuality(FFI ffi) async {
+  final session = ffi.sessionId;
+  final mode = await bind.sessionGetImageQuality(sessionId: session) ?? '';
+  final values = mode == kRemoteImageQualityCustom
+      ? await bind.sessionGetCustomImageQuality(sessionId: session)
+      : null;
+  final current = StreamQuality.fromSaved(
+      mode, values != null && values.isNotEmpty ? values.first : null);
+  final extended = versionCmp(ffi.ffiModel.pi.version, '1.2.2') >= 0 &&
+      !isOptionFixed(customQualityKey);
+  final locked = isOptionFixed(kOptionImageQuality);
+
+  Future<void> select(StreamQuality? value) async {
+    if (value == null) return;
+    final percent = value.percent;
+    if (percent != null) {
+      await bind.sessionSetCustomImageQuality(sessionId: session, value: percent);
+    } else {
+      await bind.sessionSetImageQuality(sessionId: session, value: value.mode);
+    }
+  }
+
+  return _registerRadioMenuShortcuts(ffi, [
+    for (final choice in current.choices(extended: extended))
+      TRadioMenu<StreamQuality>(
+        child: Text(choice.displayName(translate)),
+        value: choice,
+        groupValue: current,
+        onChanged: locked ? null : select,
+        actionId: switch (choice.mode) {
+          kRemoteImageQualityBest => kShortcutActionImageQualityBest,
+          kRemoteImageQualityBalanced => kShortcutActionImageQualityBalanced,
+          kRemoteImageQualityLow => kShortcutActionImageQualityLow,
+          _ => null,
+        },
+      ),
+  ], ownedActionIds: _kToolbarImageQualityActionIds);
+}
+
 Future<List<TRadioMenu<String>>> toolbarImageQuality(
     BuildContext context, String id, FFI ffi) async {
   final groupValue =
@@ -915,7 +932,7 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
       codecs.length == 4 && (codecs[0] || codecs[1] || codecs[2] || codecs[3]);
   if (!visible) {
     return _registerRadioMenuShortcuts<String>(ffi, [],
-        ownedActionIds: _kToolbarCodecActionIds);
+        ownedActionIds: kToolbarCodecActionIds);
   }
   onChanged(String? value) async {
     if (value == null) return;
@@ -946,7 +963,7 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
     if (codecs[1]) radio('AV1', 'av1', codecs[1], kShortcutActionCodecAv1),
     if (codecs[2]) radio('H264', 'h264', codecs[2], kShortcutActionCodecH264),
     if (codecs[3]) radio('H265', 'h265', codecs[3], kShortcutActionCodecH265),
-  ], ownedActionIds: _kToolbarCodecActionIds);
+  ], ownedActionIds: kToolbarCodecActionIds);
 }
 
 Future<List<TToggleMenu>> toolbarCursor(
@@ -1205,7 +1222,9 @@ Future<List<TToggleMenu>> toolbarDisplayToggle(
         sessionId: sessionId, arg: kOptionFixedFps);
     final saved =
         await bind.sessionGetOption(sessionId: sessionId, arg: 'custom-fps');
-    final target = int.tryParse(saved ?? '') ?? 60;
+    final target = isWindows
+        ? StreamFrameRate.fromSaved(saved)
+        : int.tryParse(saved ?? '') ?? 60;
     v.add(TToggleMenu(
         value: fixed,
         onChanged: (value) async {
@@ -1486,118 +1505,24 @@ void registerToolbarShortcuts(BuildContext context, String id, FFI ffi) {
   register(_kToolbarDisplayToggleActionIds,
       () => toolbarDisplayToggle(context, id, ffi));
   register(_kToolbarViewStyleActionIds, () => toolbarViewStyle(context, id, ffi));
-  register(_kToolbarImageQualityActionIds,
-      () => toolbarImageQuality(context, id, ffi));
-  register(_kToolbarCodecActionIds, () => toolbarCodec(context, id, ffi));
+  final presets = usesStreamPresets(ffi);
+  if (presets) {
+    register(_kToolbarImageQualityActionIds, () => toolbarStreamQuality(ffi));
+  } else {
+    register(_kToolbarImageQualityActionIds,
+        () => toolbarImageQuality(context, id, ffi));
+    register(kToolbarCodecActionIds, () => toolbarCodec(context, id, ffi));
+  }
 
   if (isDesktop) toolbarKeyboardToggles(ffi);
   unawaited(toolbarCursor(context, id, ffi));
   unawaited(toolbarDisplayToggle(context, id, ffi));
   unawaited(toolbarViewStyle(context, id, ffi));
-  unawaited(toolbarImageQuality(context, id, ffi));
-  unawaited(toolbarCodec(context, id, ffi));
+  if (presets) {
+    unawaited(toolbarStreamQuality(ffi));
+  } else {
+    unawaited(toolbarImageQuality(context, id, ffi));
+    unawaited(toolbarCodec(context, id, ffi));
+  }
   toolbarPrivacyMode(PrivacyModeState.find(id), context, id, ffi);
-}
-
-bool showVirtualDisplayMenu(FFI ffi) {
-  if (ffi.ffiModel.pi.platform != kPeerPlatformWindows) {
-    return false;
-  }
-  if (!ffi.ffiModel.pi.isInstalled) {
-    return false;
-  }
-  if (ffi.ffiModel.pi.isRustDeskIdd || ffi.ffiModel.pi.isAmyuniIdd) {
-    return true;
-  }
-  return false;
-}
-
-List<Widget> getVirtualDisplayMenuChildren(
-    FFI ffi, String id, VoidCallback? clickCallBack) {
-  if (!showVirtualDisplayMenu(ffi)) {
-    return [];
-  }
-  final pi = ffi.ffiModel.pi;
-  final privacyModeState = PrivacyModeState.find(id);
-  if (pi.isRustDeskIdd) {
-    final virtualDisplays = ffi.ffiModel.pi.RustDeskVirtualDisplays;
-    final children = <Widget>[];
-    for (var i = 0; i < kMaxVirtualDisplayCount; i++) {
-      children.add(Obx(() => CkbMenuButton(
-            value: virtualDisplays.contains(i + 1),
-            onChanged: privacyModeState.isNotEmpty
-                ? null
-                : (bool? value) async {
-                    if (value != null) {
-                      bind.sessionToggleVirtualDisplay(
-                          sessionId: ffi.sessionId, index: i + 1, on: value);
-                      clickCallBack?.call();
-                    }
-                  },
-            child: Text('${translate('Virtual display')} ${i + 1}'),
-            ffi: ffi,
-          )));
-    }
-    children.add(Divider());
-    children.add(Obx(() => MenuButton(
-          onPressed: privacyModeState.isNotEmpty
-              ? null
-              : () {
-                  bind.sessionToggleVirtualDisplay(
-                      sessionId: ffi.sessionId,
-                      index: kAllVirtualDisplay,
-                      on: false);
-                  clickCallBack?.call();
-                },
-          ffi: ffi,
-          child: Text(translate('Plug out all')),
-        )));
-    return children;
-  }
-  if (pi.isAmyuniIdd) {
-    final count = ffi.ffiModel.pi.amyuniVirtualDisplayCount;
-    final children = <Widget>[
-      Obx(() => Row(
-            children: [
-              TextButton(
-                onPressed: privacyModeState.isNotEmpty || count == 0
-                    ? null
-                    : () {
-                        bind.sessionToggleVirtualDisplay(
-                            sessionId: ffi.sessionId, index: 0, on: false);
-                        clickCallBack?.call();
-                      },
-                child: Icon(Icons.remove),
-              ),
-              Text(count.toString()),
-              TextButton(
-                onPressed: privacyModeState.isNotEmpty || count == 4
-                    ? null
-                    : () {
-                        bind.sessionToggleVirtualDisplay(
-                            sessionId: ffi.sessionId, index: 0, on: true);
-                        clickCallBack?.call();
-                      },
-                child: Icon(Icons.add),
-              ),
-            ],
-          )),
-      Divider(),
-      Obx(() => MenuButton(
-            onPressed: privacyModeState.isNotEmpty || count == 0
-                ? null
-                : () {
-                    bind.sessionToggleVirtualDisplay(
-                        sessionId: ffi.sessionId,
-                        index: kAllVirtualDisplay,
-                        on: false);
-                    clickCallBack?.call();
-                  },
-            ffi: ffi,
-            child: Text(translate('Plug out all')),
-          )),
-    ];
-    return children;
-  }
-  return [];
 }

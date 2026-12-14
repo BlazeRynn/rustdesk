@@ -5,12 +5,10 @@ import 'package:flutter/foundation.dart';
 
 import '../common.dart';
 import '../common/shared_state.dart' show PrivacyModeState;
-import '../common/widgets/dialog.dart'
-    show desktopTryShowTabAuditDialogCloseCancelled;
 import '../common/widgets/keyboard_shortcuts/shortcut_utils.dart';
 import '../common/widgets/keyboard_shortcuts/shortcut_actions.dart';
 import '../common/widgets/toolbar.dart'
-    show allowDisplaySwitchInPrivacyMode, showVirtualDisplayMenu;
+    show allowDisplaySwitchInPrivacyMode, kToolbarCodecActionIds;
 import '../consts.dart';
 import '../desktop/widgets/remote_toolbar.dart' show ToolbarState;
 import 'chat_model.dart' show ChatModel, MessageKey, VoiceCallStatus;
@@ -236,6 +234,7 @@ class ShortcutModel {
       includeViewModeShortcut: true,
       includeVoiceCallShortcut: !isWeb && !isIOS,
       excludedActions: Set.unmodifiable({
+        if (isWindows) ...kToolbarCodecActionIds,
         if (!isDesktop) ...[
           kShortcutActionSwitchDisplayAll,
           kShortcutActionToggleEnableFileCopyPaste,
@@ -443,12 +442,6 @@ void registerSessionShortcutActions(
     // including the audit-log confirmation dialog so a shortcut close goes
     // through the same path as a menu close.
     ffi.shortcutModel.register(kShortcutActionCloseTab, () async {
-      if (await desktopTryShowTabAuditDialogCloseCancelled(
-        id: ffi.id,
-        tabController: tabController,
-      )) {
-        return;
-      }
       tabController.closeBy(ffi.id);
     });
   }
@@ -502,8 +495,6 @@ void registerSessionShortcutActions(
   //     auto-registers; the desktop session-start handler below registers
   //     first and the helper's auto-register on mobile takes over after its
   //     unawaited future resolves.)
-  //   * Plug out all virtual displays — built in `getVirtualDisplayMenuChildren`
-  //     as a MenuButton, not a TToggleMenu.
   //   * Toggle Input Source — cycle action; the toolbar exposes per-source
   //     radios but no single "cycle to next source" entry.
 
@@ -554,24 +545,6 @@ void registerSessionShortcutActions(
   registerKeyboardMode(kShortcutActionKeyboardModeMap, kKeyMapMode);
   registerKeyboardMode(kShortcutActionKeyboardModeTranslate, kKeyTranslateMode);
   registerKeyboardMode(kShortcutActionKeyboardModeLegacy, kKeyLegacyMode);
-
-  // Plug out all virtual displays (Windows + IDD only). Mirrors the toolbar's
-  // "Plug out all" button — present in both IDD modes (RustDesk + Amyuni),
-  // built as a MenuButton inside `getVirtualDisplayMenuChildren`.
-  ffi.shortcutModel.register(kShortcutActionPlugOutAllVirtualDisplays, () {
-    if (ffi.connType != ConnType.defaultConn ||
-        !showVirtualDisplayMenu(ffi) ||
-        PrivacyModeState.find(ffi.id).value.isNotEmpty ||
-        (ffi.ffiModel.pi.isAmyuniIdd &&
-            ffi.ffiModel.pi.amyuniVirtualDisplayCount == 0)) {
-      return;
-    }
-    bind.sessionToggleVirtualDisplay(
-      sessionId: sessionId,
-      index: kAllVirtualDisplay,
-      on: false,
-    );
-  });
 
   // Privacy mode 1 / 2 — fallback handlers for the single-impl and null-impls
   // branches of `toolbarPrivacyMode`. The multi-impl branch tags each entry

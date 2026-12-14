@@ -45,10 +45,8 @@ class _PortForwardTabPageState extends State<PortForwardTabPage> {
           id: params['id'],
           password: params['password'],
           loginMethod: params['loginMethod'] ?? '',
-          isSharedPassword: params['isSharedPassword'],
           tabController: tabController,
           isRDP: isRDP,
-          forceRelay: params['forceRelay'],
           connToken: params['connToken'],
         )));
   }
@@ -81,10 +79,8 @@ class _PortForwardTabPageState extends State<PortForwardTabPage> {
               id: id,
               password: args['password'],
               loginMethod: args['loginMethod'] ?? '',
-              isSharedPassword: args['isSharedPassword'],
               isRDP: isRDP,
               tabController: tabController,
-              forceRelay: args['forceRelay'],
               connToken: args['connToken'],
             )));
       } else if (call.method == "onDestroy") {

@@ -226,26 +226,20 @@ class RustDeskMultiWindowManager {
     List<int> windows, {
     String? password,
     String loginMethod = '',
-    bool? forceRelay,
     String? switchUuid,
     bool? isRDP,
-    bool? isSharedPassword,
     String? connToken,
   }) async {
     var params = {
       "type": type.index,
       "id": remoteId,
       "password": password,
-      "forceRelay": forceRelay
     };
     if (switchUuid != null) {
       params['switch_uuid'] = switchUuid;
     }
     if (isRDP != null) {
       params['isRDP'] = isRDP;
-    }
-    if (isSharedPassword != null) {
-      params['isSharedPassword'] = isSharedPassword;
     }
     if (connToken != null) {
       params['connToken'] = connToken;
@@ -275,9 +269,7 @@ class RustDeskMultiWindowManager {
     String remoteId, {
     String? password,
     String loginMethod = '',
-    bool? isSharedPassword,
     String? switchUuid,
-    bool? forceRelay,
   }) async {
     return await newSession(
       WindowType.RemoteDesktop,
@@ -286,9 +278,7 @@ class RustDeskMultiWindowManager {
       _remoteDesktopWindows,
       password: password,
       loginMethod: loginMethod,
-      forceRelay: forceRelay,
       switchUuid: switchUuid,
-      isSharedPassword: isSharedPassword,
     );
   }
 
@@ -296,8 +286,6 @@ class RustDeskMultiWindowManager {
     String remoteId, {
     String? password,
     String loginMethod = '',
-    bool? isSharedPassword,
-    bool? forceRelay,
     String? connToken,
   }) async {
     return await newSession(
@@ -307,8 +295,6 @@ class RustDeskMultiWindowManager {
       _fileTransferWindows,
       password: password,
       loginMethod: loginMethod,
-      forceRelay: forceRelay,
-      isSharedPassword: isSharedPassword,
       connToken: connToken,
     );
   }
@@ -317,9 +303,7 @@ class RustDeskMultiWindowManager {
     String remoteId, {
     String? password,
     String loginMethod = '',
-    bool? isSharedPassword,
     String? switchUuid,
-    bool? forceRelay,
     String? connToken,
   }) async {
     return await newSession(
@@ -329,9 +313,7 @@ class RustDeskMultiWindowManager {
       _viewCameraWindows,
       password: password,
       loginMethod: loginMethod,
-      forceRelay: forceRelay,
       switchUuid: switchUuid,
-      isSharedPassword: isSharedPassword,
       connToken: connToken,
     );
   }
@@ -341,8 +323,6 @@ class RustDeskMultiWindowManager {
     bool isRDP, {
     String? password,
     String loginMethod = '',
-    bool? isSharedPassword,
-    bool? forceRelay,
     String? connToken,
   }) async {
     return await newSession(
@@ -352,9 +332,7 @@ class RustDeskMultiWindowManager {
       _portForwardWindows,
       password: password,
       loginMethod: loginMethod,
-      forceRelay: forceRelay,
       isRDP: isRDP,
-      isSharedPassword: isSharedPassword,
       connToken: connToken,
     );
   }
@@ -363,8 +341,6 @@ class RustDeskMultiWindowManager {
     String remoteId, {
     String? password,
     String loginMethod = '',
-    bool? isSharedPassword,
-    bool? forceRelay,
     String? connToken,
   }) async {
     // Iterate through terminal windows in reverse order to prioritize
@@ -384,8 +360,6 @@ class RustDeskMultiWindowManager {
       "type": WindowType.Terminal.index,
       "id": remoteId,
       "password": password,
-      "forceRelay": forceRelay,
-      "isSharedPassword": isSharedPassword,
       "connToken": connToken,
     };
     if (loginMethod.isNotEmpty) {

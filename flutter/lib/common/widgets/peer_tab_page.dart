@@ -2,9 +2,7 @@ import 'dart:ui' as ui;
 
 import 'package:bot_toast/bot_toast.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter_hbb/common/widgets/address_book.dart';
 import 'package:flutter_hbb/common/widgets/dialog.dart';
-import 'package:flutter_hbb/common/widgets/my_group.dart';
 import 'package:flutter_hbb/common/widgets/peers_view.dart';
 import 'package:flutter_hbb/common/widgets/peer_card.dart';
 import 'package:flutter_hbb/consts.dart';
@@ -12,8 +10,6 @@ import 'package:flutter_hbb/desktop/widgets/popup_menu.dart';
 import 'package:flutter_hbb/desktop/widgets/material_mod_popup_menu.dart'
     as mod_menu;
 import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
-import 'package:flutter_hbb/models/ab_model.dart';
-import 'package:flutter_hbb/models/peer_model.dart';
 
 import 'package:flutter_hbb/models/peer_tab_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
@@ -21,7 +17,6 @@ import 'package:flutter_svg/flutter_svg.dart';
 import 'package:get/get.dart';
 import 'package:provider/provider.dart';
 import 'package:pull_down_button/pull_down_button.dart';
-import 'package:url_launcher/url_launcher_string.dart';
 
 import '../../common.dart';
 import '../../models/platform_model.dart';
@@ -34,8 +29,7 @@ class PeerTabPage extends StatefulWidget {
 
 class _TabEntry {
   final Widget widget;
-  final Function({dynamic hint})? load;
-  _TabEntry(this.widget, [this.load]);
+  _TabEntry(this.widget);
 }
 
 EdgeInsets? _menuPadding() {
@@ -54,26 +48,13 @@ class _PeerTabPageState extends State<PeerTabPage>
     _TabEntry(DiscoveredPeersView(
       menuPadding: _menuPadding(),
     )),
-    _TabEntry(
-        AddressBook(
-          menuPadding: _menuPadding(),
-        ),
-        ({dynamic hint}) => gFFI.abModel.pullAb(
-            force: hint == null ? ForcePullAb.listAndCurrent : null,
-            quiet: false)),
-    _TabEntry(
-      MyGroup(
-        menuPadding: _menuPadding(),
-      ),
-      ({dynamic hint}) => gFFI.groupModel.pull(force: hint == null),
-    ),
   ];
   RelativeRect? mobileTabContextMenuPos;
 
   final isOptVisiableFixed = isOptionFixed(kOptionPeerTabVisible);
 
   _PeerTabPageState() {
-    _loadLocalOptions();
+    if (!isWindows) _loadLocalOptions();
   }
 
   void _loadLocalOptions() {
@@ -85,8 +66,6 @@ class _PeerTabPageState extends State<PeerTabPage>
               ? PeerUiType.tile
               : PeerUiType.list;
     }
-    hideAbTagsPanel.value =
-        bind.mainGetLocalOption(key: kOptionHideAbTagsPanel) == 'Y';
   }
 
   Future<void> handleTabSelection(int tabIndex) async {
@@ -95,13 +74,13 @@ class _PeerTabPageState extends State<PeerTabPage>
         gFFI.peerTabModel.setCurrentTabCachedPeers([]);
       }
       gFFI.peerTabModel.setCurrentTab(tabIndex);
-      entries[tabIndex].load?.call(hint: false);
     }
   }
 
   @override
   Widget build(BuildContext context) {
     final model = Provider.of<PeerTabModel>(context);
+    if (isWindows) return _desktopDevices(model);
     Widget selectionWrap(Widget widget) {
       return model.multiSelectionMode ? createMultiSelectionBar(model) : widget;
     }
@@ -133,6 +112,38 @@ class _PeerTabPageState extends State<PeerTabPage>
         _createPeersView(),
       ],
     );
+  }
+
+  Widget _desktopDevices(PeerTabModel model) {
+    return Column(children: [
+      SizedBox(
+        height: model.multiSelectionMode ? 36 : 30,
+        child: model.multiSelectionMode
+            ? createMultiSelectionBar(model)
+            : Row(children: [
+                Expanded(
+                  child: Text(translate('Accessible devices'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                      fontSize: 12, fontWeight: FontWeight.w600)),
+                ),
+                const PeerSearchBar(),
+                const SizedBox(width: 12),
+                _createMultiSelection(),
+                const SizedBox(width: 8),
+                Tooltip(
+                  message: translate('Refresh'),
+                  child: RefreshWidget(
+                    onPressed: refreshDesktopPeers,
+                  child: const Icon(Icons.refresh_rounded, size: 18),
+                  ),
+                ),
+              ]),
+      ),
+      const SizedBox(height: 2),
+      Expanded(child: entries.first.widget),
+    ]);
   }
 
   Widget _createSwitchBar(BuildContext context) {
@@ -207,32 +218,6 @@ class _PeerTabPageState extends State<PeerTabPage>
     return Expanded(
         child: child.marginSymmetric(
             vertical: (isDesktop || isWebDesktop) ? 12.0 : 6.0));
-  }
-
-  Widget _createRefresh(
-      {required PeerTabIndex index, required RxBool loading}) {
-    final model = Provider.of<PeerTabModel>(context);
-    final textColor = Theme.of(context).textTheme.titleLarge?.color;
-    return Offstage(
-      offstage: model.currentTab != index.index,
-      child: Tooltip(
-        message: translate('Refresh'),
-        child: RefreshWidget(
-            onPressed: () {
-              if (gFFI.peerTabModel.currentTab < entries.length) {
-                entries[gFFI.peerTabModel.currentTab].load?.call();
-              }
-            },
-            spinning: loading,
-            child: RotatedBox(
-                quarterTurns: 2,
-                child: Icon(
-                  Icons.refresh,
-                  size: 18,
-                  color: textColor,
-                ))),
-      ),
-    );
   }
 
   Widget _createPeerViewTypeSwitch(BuildContext context) {
@@ -367,8 +352,6 @@ class _PeerTabPageState extends State<PeerTabPage>
             children: [
               deleteSelection(),
               addSelectionToFav(),
-              addSelectionToAb(),
-              editSelectionTags(),
             ],
           ),
         ),
@@ -385,41 +368,39 @@ class _PeerTabPageState extends State<PeerTabPage>
 
   Widget deleteSelection() {
     final model = Provider.of<PeerTabModel>(context);
-    if (model.currentTab == PeerTabIndex.group.index) {
-      return Offstage();
-    }
     return _hoverAction(
         context: context,
         toolTip: translate('Delete'),
         onTap: () {
           onSubmit() async {
             final peers = model.selectedPeers;
-            switch (model.currentTab) {
-              case 0:
-                for (var p in peers) {
-                  await bind.mainRemovePeer(id: p.id);
-                }
-                bind.mainLoadRecentPeers();
-                break;
-              case 1:
-                final favs = (await bind.mainGetFav()).toList();
-                peers.map((p) {
-                  favs.remove(p.id);
-                }).toList();
-                await bind.mainStoreFav(favs: favs);
-                bind.mainLoadFavPeers();
-                break;
-              case 2:
-                for (var p in peers) {
-                  await bind.mainRemoveDiscovered(id: p.id);
-                }
-                bind.mainLoadLanPeers();
-                break;
-              case 3:
-                await gFFI.abModel.deletePeers(peers.map((p) => p.id).toList());
-                break;
-              default:
-                break;
+            if (isWindows) {
+              await removeDesktopPeers(peers.map((peer) => peer.id));
+            } else {
+              switch (model.currentTab) {
+                case 0:
+                  for (var p in peers) {
+                    await bind.mainRemovePeer(id: p.id);
+                  }
+                  bind.mainLoadRecentPeers();
+                  break;
+                case 1:
+                  final favs = (await bind.mainGetFav()).toList();
+                  peers.map((p) {
+                    favs.remove(p.id);
+                  }).toList();
+                  await bind.mainStoreFav(favs: favs);
+                  bind.mainLoadFavPeers();
+                  break;
+                case 2:
+                  for (var p in peers) {
+                    await bind.mainRemoveDiscovered(id: p.id);
+                  }
+                  bind.mainLoadLanPeers();
+                  break;
+                default:
+                  break;
+              }
             }
             gFFI.peerTabModel.setMultiSelectionMode(false);
             if (model.currentTab != 3) showToast(translate('Successful'));
@@ -433,8 +414,7 @@ class _PeerTabPageState extends State<PeerTabPage>
   Widget addSelectionToFav() {
     final model = Provider.of<PeerTabModel>(context);
     return Offstage(
-      offstage:
-          model.currentTab != PeerTabIndex.recent.index, // show based on recent
+      offstage: !isWindows && model.currentTab != PeerTabIndex.recent.index,
       child: _hoverAction(
         context: context,
         toolTip: translate('Add to Favorites'),
@@ -447,55 +427,12 @@ class _PeerTabPageState extends State<PeerTabPage>
             }
           }
           await bind.mainStoreFav(favs: favs);
+          if (isWindows) await bind.mainLoadFavPeers();
           model.setMultiSelectionMode(false);
           showToast(translate('Successful'));
         },
         child: Icon(PeerTabModel.icons[PeerTabIndex.fav.index]),
       ).marginOnly(left: !(isDesktop || isWebDesktop) ? 11 : 6),
-    );
-  }
-
-  Widget addSelectionToAb() {
-    final model = Provider.of<PeerTabModel>(context);
-    final addressbooks = gFFI.abModel.addressBooksCanWrite();
-    if (model.currentTab == PeerTabIndex.ab.index) {
-      addressbooks.remove(gFFI.abModel.currentName.value);
-    }
-    return Offstage(
-      offstage: !gFFI.userModel.isLogin || addressbooks.isEmpty,
-      child: _hoverAction(
-        context: context,
-        toolTip: translate('Add to address book'),
-        onTap: () {
-          final peers = model.selectedPeers.map((e) => Peer.copy(e)).toList();
-          addPeersToAbDialog(peers);
-          model.setMultiSelectionMode(false);
-        },
-        child: Icon(PeerTabModel.icons[PeerTabIndex.ab.index]),
-      ).marginOnly(left: !(isDesktop || isWebDesktop) ? 11 : 6),
-    );
-  }
-
-  Widget editSelectionTags() {
-    final model = Provider.of<PeerTabModel>(context);
-    return Offstage(
-      offstage: !gFFI.userModel.isLogin ||
-          model.currentTab != PeerTabIndex.ab.index ||
-          gFFI.abModel.currentAbTags.isEmpty,
-      child: _hoverAction(
-              context: context,
-              toolTip: translate('Edit Tag'),
-              onTap: () {
-                editAbTagDialog(List.empty(), (selectedTags) async {
-                  final peers = model.selectedPeers;
-                  await gFFI.abModel.changeTagForPeers(
-                      peers.map((p) => p.id).toList(), selectedTags);
-                  model.setMultiSelectionMode(false);
-                  showToast(translate('Successful'));
-                });
-              },
-              child: Icon(Icons.tag))
-          .marginOnly(left: !(isDesktop || isWebDesktop) ? 11 : 6),
     );
   }
 
@@ -533,53 +470,10 @@ class _PeerTabPageState extends State<PeerTabPage>
         .marginOnly(left: 6);
   }
 
-  Widget _toggleTags() {
-    return _hoverAction(
-        context: context,
-        toolTip: translate('Toggle Tags'),
-        hoverableWhenfalse: hideAbTagsPanel,
-        child: Icon(
-          Icons.tag_rounded,
-          size: 18,
-        ),
-        onTap: () async {
-          await bind.mainSetLocalOption(
-              key: kOptionHideAbTagsPanel,
-              value: hideAbTagsPanel.value ? defaultOptionNo : "Y");
-          hideAbTagsPanel.value = !hideAbTagsPanel.value;
-        });
-  }
-
-  Widget _openWebConsole() {
-    return _hoverAction(
-        context: context,
-        toolTip: translate('ab_web_console_tip'),
-        child: Icon(
-          Icons.open_in_new,
-          size: 18,
-        ),
-        onTap: () async {
-          final url = await bind.mainGetApiServer();
-          if (await canLaunchUrlString(url)) {
-            launchUrlString(url);
-          }
-        });
-  }
-
-  bool _showWebConsole(PeerTabModel model) =>
-      model.currentTab == PeerTabIndex.ab.index &&
-      gFFI.userModel.isLogin &&
-      !gFFI.abModel.legacyMode.value &&
-      gFFI.abModel.current.canWrite();
-
   List<Widget> _landscapeRightActions(BuildContext context) {
     final model = Provider.of<PeerTabModel>(context);
     return [
       const PeerSearchBar().marginOnly(right: 13),
-      _createRefresh(
-          index: PeerTabIndex.ab, loading: gFFI.abModel.currentAbLoading),
-      _createRefresh(
-          index: PeerTabIndex.group, loading: gFFI.groupModel.groupLoading),
       Offstage(
         offstage: model.currentTabCachedPeers.isEmpty,
         child: _createMultiSelection(),
@@ -588,14 +482,6 @@ class _PeerTabPageState extends State<PeerTabPage>
       Offstage(
         offstage: model.currentTab == PeerTabIndex.recent.index,
         child: PeerSortDropdown(),
-      ),
-      Offstage(
-        offstage: !_showWebConsole(model),
-        child: _openWebConsole(),
-      ),
-      Offstage(
-        offstage: model.currentTab != PeerTabIndex.ab.index,
-        child: _toggleTags(),
       ),
     ];
   }
@@ -647,22 +533,12 @@ class _PeerTabPageState extends State<PeerTabPage>
     // Always show search, refresh
     List<Widget> actions = [
       const PeerSearchBar(),
-      if (model.currentTab == PeerTabIndex.ab.index)
-        _createRefresh(
-            index: PeerTabIndex.ab, loading: gFFI.abModel.currentAbLoading),
-      if (model.currentTab == PeerTabIndex.group.index)
-        _createRefresh(
-            index: PeerTabIndex.group, loading: gFFI.groupModel.groupLoading),
     ];
     final List<Widget> dynamicActions = [
       if (model.currentTabCachedPeers.isNotEmpty) _createMultiSelection(),
       if (model.currentTab != PeerTabIndex.recent.index) PeerSortDropdown(),
-      if (_showWebConsole(model)) _openWebConsole(),
-      if (model.currentTab == PeerTabIndex.ab.index) _toggleTags()
     ];
-    final rightWidth = availableWidth -
-        searchWidth -
-        (actions.length == 2 ? otherActionWidth : 0);
+    final rightWidth = availableWidth - searchWidth;
     final availablePositions = rightWidth ~/ otherActionWidth;
 
     if (availablePositions < dynamicActions.length &&

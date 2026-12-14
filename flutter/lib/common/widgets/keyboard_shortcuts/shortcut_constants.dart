@@ -55,13 +55,6 @@ const kShortcutActionCodecVp9 = 'codec_vp9';
 const kShortcutActionCodecAv1 = 'codec_av1';
 const kShortcutActionCodecH264 = 'codec_h264';
 const kShortcutActionCodecH265 = 'codec_h265';
-// Plug out every virtual display in one shot — toolbar exposes this in
-// both IDD modes (RustDesk and Amyuni). Per-index virtual-display toggles
-// (RustDesk IDD's 4 checkboxes) and the +/- count buttons (Amyuni-only)
-// are NOT exposed as shortcuts: per-index is too granular, and +/- has
-// no toolbar counterpart on RustDesk IDD peers.
-const kShortcutActionPlugOutAllVirtualDisplays =
-    'plug_out_all_virtual_displays';
 const kShortcutActionToggleRelativeMouseMode = 'toggle_relative_mouse_mode';
 const kShortcutActionToggleFollowRemoteCursor = 'toggle_follow_remote_cursor';
 const kShortcutActionToggleFollowRemoteWindow = 'toggle_follow_remote_window';

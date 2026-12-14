@@ -15,37 +15,44 @@ Peer _peer({
     hostname: hostname,
     alias: alias,
     platform: '',
-    tags: [],
-    hash: '',
-    password: '',
-    forceAlwaysRelay: false,
     rdpPort: '',
     rdpUsername: '',
-    loginName: '',
-    device_group_name: '',
-    note: '',
   );
   peer.online = online;
   return peer;
 }
 
 void main() {
-  test('merged autocomplete peers keep address book metadata and online state',
-      () {
-    final peers = mergeAutocompletePeers(
-      addressBookPeers: [
-        _peer(id: '123456789', alias: 'Office PC', username: 'ab-user'),
-      ],
-      lanPeers: [
-        _peer(id: '123456789', username: 'lan-user', online: true),
-      ],
+  test('autocomplete merges recent and discovered endpoints', () {
+    final peers = mergePeers(
+      recentPeers: [_peer(id: '192.168.1.24')],
+      lanPeers: [_peer(id: '192.168.1.24', alias: 'Office PC', username: 'lan-user', online: true)],
     );
 
     expect(peers, hasLength(1));
-    expect(peers.single.id, '123456789');
+    expect(peers.single.id, '192.168.1.24');
     expect(peers.single.alias, 'Office PC');
-    expect(peers.single.username, 'ab-user');
+    expect(peers.single.username, 'lan-user');
     expect(peers.single.online, isTrue);
+  });
+
+  test('one tile per address with local names, favorites and live discovery',
+      () {
+    final home = _peer(id: '192.168.1.2', alias: 'Office');
+    final peers = mergePeers(
+      recentPeers: [home],
+      favoritePeers: [home, _peer(id: 'desk.example.org')],
+      lanPeers: [
+        _peer(id: home.id, hostname: 'DESKTOP', online: true),
+        _peer(id: '${home.id}:22000'),
+      ],
+    );
+    expect(peers.map((p) => p.id),
+        [home.id, 'desk.example.org', '${home.id}:22000']);
+    expect(peers.first.alias, 'Office');
+    expect(peers.first.hostname, 'DESKTOP');
+    expect(peers.first.online, isTrue);
+    expect(home.online, isFalse);
   });
 
   test('online callback updates currently displayed options', () async {

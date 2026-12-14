@@ -1,3 +1,6 @@
+import 'package:flutter_hbb/common.dart' show isWindows;
+import 'package:flutter_hbb/models/stream_quality.dart';
+
 import 'shortcut_constants.dart';
 import 'shortcut_utils.dart';
 
@@ -70,7 +73,7 @@ final List<KeyboardShortcutActionGroup> kKeyboardShortcutActionGroups = [
         kShortcutActionToggleRecording, 'Toggle session recording'),
     KeyboardShortcutActionEntry(kShortcutActionScreenshot, 'Take screenshot'),
   ]),
-  // Display: subgroups (View Mode → Image Quality → Codec → Virtual display)
+  // Display: subgroups (View Mode → Image Quality → Codec)
   // first, then the direct items (cursor toggles + display toggles), then
   // Privacy mode subgroup last — matching `_DisplayMenu.menuChildrenGetter`
   // exactly. Rebalancing this order should also rebalance the toolbar.
@@ -85,11 +88,14 @@ final List<KeyboardShortcutActionGroup> kKeyboardShortcutActionGroups = [
     ]),
     KeyboardShortcutActionSubgroup('Image Quality', [
       KeyboardShortcutActionEntry(
-          kShortcutActionImageQualityBest, 'Good image quality'),
+            kShortcutActionImageQualityBest,
+            isWindows ? StreamQuality.hd.label : 'Good image quality'),
       KeyboardShortcutActionEntry(
-          kShortcutActionImageQualityBalanced, 'Balanced'),
+            kShortcutActionImageQualityBalanced,
+            isWindows ? StreamQuality.balanced.label : 'Balanced'),
       KeyboardShortcutActionEntry(
-          kShortcutActionImageQualityLow, 'Optimize reaction time'),
+            kShortcutActionImageQualityLow,
+            isWindows ? StreamQuality.smooth.label : 'Optimize reaction time'),
     ]),
     KeyboardShortcutActionSubgroup('Codec', [
       KeyboardShortcutActionEntry(kShortcutActionCodecAuto, 'Auto'),
@@ -98,10 +104,6 @@ final List<KeyboardShortcutActionGroup> kKeyboardShortcutActionGroups = [
       KeyboardShortcutActionEntry(kShortcutActionCodecAv1, 'AV1'),
       KeyboardShortcutActionEntry(kShortcutActionCodecH264, 'H264'),
       KeyboardShortcutActionEntry(kShortcutActionCodecH265, 'H265'),
-    ]),
-    KeyboardShortcutActionSubgroup('Virtual display', [
-      KeyboardShortcutActionEntry(
-          kShortcutActionPlugOutAllVirtualDisplays, 'Plug out all'),
     ]),
     // Direct items: cursorToggles + display toggles, in toolbar order.
     KeyboardShortcutActionEntry(

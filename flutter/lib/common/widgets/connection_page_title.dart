@@ -20,7 +20,7 @@ Widget getConnectionPageTitle(BuildContext context, bool isWeb) {
           ).marginOnly(right: 4),
           Tooltip(
             waitDuration: Duration(milliseconds: 300),
-            message: translate(isWeb ? "web_id_input_tip" : "id_input_tip"),
+                message: '${translate("Direct IP Access")}\n192.168.1.10\ndesk.example.org:21118',
             child: Icon(
               Icons.help_outline_outlined,
               size: 16,

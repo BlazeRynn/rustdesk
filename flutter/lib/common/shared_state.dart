@@ -86,14 +86,13 @@ class ConnectionType {
   static String get strSecure => 'secure';
   static String get strInsecure => 'insecure';
   static String get strDirect => '';
-  static String get strIndirect => '_relay';
 
   void setSecure(bool v) {
     _secure.value = v ? strSecure : strInsecure;
   }
 
   void setDirect(bool v) {
-    _direct.value = v ? strDirect : strIndirect;
+    _direct.value = v ? strDirect : kInvalidValueStr;
   }
 
   void setStreamType(String v) {

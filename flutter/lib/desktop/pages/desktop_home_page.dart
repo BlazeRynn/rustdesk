@@ -24,6 +24,8 @@ import 'package:url_launcher/url_launcher.dart';
 import 'package:window_manager/window_manager.dart';
 import 'package:window_size/window_size.dart' as window_size;
 import '../widgets/button.dart';
+import '../widgets/direct_home.dart';
+import 'package:flutter_hbb/desktop/widgets/windows_desktop.dart';
 
 class DesktopHomePage extends StatefulWidget {
   const DesktopHomePage({Key? key}) : super(key: key);
@@ -48,6 +50,17 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   var watchIsInputMonitoring = false;
   var watchIsCanRecordAudio = false;
   Timer? _updateTimer;
+  List<String> _lanAddresses = const [];
+
+  Future<void> _refreshLanAddresses() async {
+    final addresses = await bind.mainGetCommon(key: 'lan-addresses');
+    if (!mounted) return;
+    setState(() {
+      _lanAddresses = addresses.isEmpty ? [] : addresses.split(',');
+      gFFI.serverModel.serverId.text =
+          _lanAddresses.isEmpty ? translate('Not available') : _lanAddresses.first;
+    });
+  }
   bool isCardClosed = false;
 
   final RxBool _editHover = false.obs;
@@ -59,6 +72,9 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   Widget build(BuildContext context) {
     super.build(context);
     final isIncomingOnly = bind.isIncomingOnly();
+    if (isWindows && !isIncomingOnly) {
+      return _buildBlock(child: WindowsDesktop(child: _directHome(context)));
+    }
     return _buildBlock(
         child: Row(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -73,6 +89,158 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   Widget _buildBlock({required Widget child}) {
     return buildRemoteBlock(
         block: _block, mask: true, use: canBeBlocked, child: child);
+  }
+
+  Widget _directHome(BuildContext context) {
+    final outgoing = bind.isOutgoingOnly();
+    final settings = bind.isDisableSettings()
+        ? null
+        : IconButton(
+            iconSize: 16,
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints.tightFor(width: 28, height: 28),
+            tooltip: translate('Settings'),
+            icon: const Icon(Icons.settings_outlined),
+            onPressed: DesktopTabPage.onAddSetting,
+          );
+    return ColoredBox(
+      color: WindowsDesktop.canvas(context),
+      child: Column(children: [
+        if (!outgoing) buildPresetPasswordWarning(),
+        if (bind.isCustomClient()) loadLogo(),
+        if (systemError.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.all(8),
+            child: Text(translate(systemError),
+                style: TextStyle(color: Theme.of(context).colorScheme.error)),
+          ),
+        const Expanded(child: ConnectionPage()),
+        if (!outgoing)
+          LocalAccessBar(
+            status: const OnlineStatusWidget(),
+            label: translate('Your Desktop'),
+            settings: settings,
+            details: (_) => ListenableBuilder(
+              listenable: gFFI.serverModel,
+              builder: (context, _) => _localDetails(context, gFFI.serverModel),
+            ),
+          )
+        else if (settings != null)
+          Align(alignment: Alignment.centerRight, child: settings),
+      ]),
+    );
+  }
+
+  Widget _localDetails(BuildContext context, ServerModel model) {
+    final showPassword = !svcStopped.value &&
+        model.approveMode != 'click' &&
+        model.verificationMethod != kUsePermanentPassword;
+    final colors = Theme.of(context).colorScheme;
+    Widget action(IconData icon, String label, VoidCallback onTap) =>
+        IconButton(
+          icon: Icon(icon, size: 16),
+          tooltip: translate(label),
+          constraints: const BoxConstraints.tightFor(width: 30, height: 30),
+          padding: EdgeInsets.zero,
+          onPressed: onTap,
+        );
+
+    Widget field(
+        String title, TextEditingController controller, List<Widget> actions) {
+      return ValueListenableBuilder<TextEditingValue>(
+        valueListenable: controller,
+        builder: (context, value, _) {
+          final text = value.text;
+          final available = text.isNotEmpty &&
+              text != '-' &&
+              text != translate('Not available');
+          return Container(
+            padding: const EdgeInsets.fromLTRB(10, 3, 6, 7),
+            decoration: BoxDecoration(
+              color: Theme.of(context).scaffoldBackgroundColor,
+              borderRadius: WindowsDesktop.radius,
+              border: Border.all(color: colors.onSurface.withOpacity(.10)),
+            ),
+            child:
+                Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Row(children: [
+                Expanded(
+                    child: Text(title,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                            fontSize: 12,
+                            color: colors.onSurface.withOpacity(.65)))),
+                ...actions,
+                if (available)
+                  action(Icons.copy_rounded, 'Copy to clipboard', () async {
+                    await Clipboard.setData(ClipboardData(text: text));
+                    showToast(translate('Copied'));
+                  }),
+              ]),
+              SelectableText(available ? text : translate('Not available'),
+                  style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color:
+                          colors.onSurface.withOpacity(available ? 1 : .55))),
+            ]),
+          );
+        },
+      );
+    }
+
+    final address = field(translate('Local Address'), model.serverId, [
+      if (_lanAddresses.length > 1)
+        PopupMenuButton<String>(
+          padding: EdgeInsets.zero,
+          tooltip: translate('Local Address'),
+          onSelected: (ip) => model.serverId.text = ip,
+          itemBuilder: (_) => [
+            for (final ip in _lanAddresses)
+              PopupMenuItem(value: ip, child: Text(ip)),
+          ],
+          child: const SizedBox.square(
+              dimension: 30, child: Icon(Icons.unfold_more_rounded, size: 18)),
+        ),
+      action(Icons.refresh, 'Refresh', _refreshLanAddresses),
+    ]);
+    final password = field(translate('One-time Password'), model.serverPasswd, [
+      if (showPassword)
+        action(Icons.refresh, 'Refresh Password',
+            () => bind.mainUpdateTemporaryPassword()),
+      if (!bind.isDisableSettings())
+        action(Icons.edit_outlined, 'Change Password',
+            () => DesktopSettingPage.switch2page(SettingsTabKey.safety)),
+    ]);
+    return Column(mainAxisSize: MainAxisSize.min, children: [
+      LayoutBuilder(
+          builder: (_, bounds) => bounds.maxWidth < 470
+              ? Column(children: [address, const SizedBox(height: 8), password])
+              : Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Expanded(child: address),
+                  const SizedBox(width: 12),
+                  Expanded(child: password),
+                ])),
+      if (!bind.isDisableInstallation() &&
+          bind.mainIsInstalled() &&
+          !svcStopped.value &&
+          !bind.mainIsInstalledDaemon(prompt: false))
+        TextButton(
+          onPressed: () async {
+            await rustDeskWinManager.closeAllSubWindows();
+            await start_service(true);
+          },
+          child: Text(translate('install_daemon_tip')),
+        ),
+      if (!bind.isDisableInstallation() && !bind.mainIsInstalled())
+        TextButton(
+          onPressed: () async {
+            await rustDeskWinManager.closeAllSubWindows();
+            bind.mainGotoInstall();
+          },
+          child: Text(translate('Install')),
+        ),
+    ]);
   }
 
   Widget buildLeftPane(BuildContext context) {
@@ -211,7 +379,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          translate("ID"),
+                          'IP',
                           style: TextStyle(
                               fontSize: 14,
                               color: Theme.of(context)
@@ -220,7 +388,25 @@ class _DesktopHomePageState extends State<DesktopHomePage>
                                   ?.color
                                   ?.withOpacity(0.5)),
                         ).marginOnly(top: 5),
-                        buildPopupMenu(context)
+                          Row(children: [
+                            if (_lanAddresses.length > 1)
+                              PopupMenuButton<String>(
+                                padding: EdgeInsets.zero,
+                                icon: const Icon(Icons.arrow_drop_down),
+                                onSelected: (ip) => model.serverId.text = ip,
+                                itemBuilder: (_) => [
+                                  for (final ip in _lanAddresses)
+                                    PopupMenuItem(value: ip, child: Text(ip)),
+                                ],
+                              ),
+                            IconButton(
+                              icon: const Icon(Icons.refresh, size: 17),
+                              padding: EdgeInsets.zero,
+                              tooltip: translate('Refresh'),
+                              onPressed: _refreshLanAddresses,
+                            ),
+                            buildPopupMenu(context),
+                          ])
                       ],
                     ),
                   ),
@@ -239,7 +425,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
                           contentPadding: EdgeInsets.only(top: 10, bottom: 10),
                         ),
                         style: TextStyle(
-                          fontSize: 22,
+                          fontSize: 17,
                         ),
                       ).workaroundFreezeLinuxMint(),
                     ),
@@ -412,7 +598,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
           ),
           if (!isOutgoingOnly)
             Text(
-              translate("desk_tip"),
+                  '${translate("Settings")} → ${translate("Security")} → ${translate("Enable direct IP access")}',
               overflow: TextOverflow.clip,
               style: Theme.of(context).textTheme.bodySmall,
             ),
@@ -716,8 +902,8 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   @override
   void initState() {
     super.initState();
+    _refreshLanAddresses();
     _updateTimer = periodic_immediate(const Duration(seconds: 1), () async {
-      await gFFI.serverModel.fetchID();
       final error = await bind.mainGetError();
       if (systemError != error) {
         systemError = error;
@@ -799,8 +985,6 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       }
       if (call.method == kWindowMainWindowOnTop) {
         windowOnTop(null);
-      } else if (call.method == kWindowRefreshCurrentUser) {
-        gFFI.userModel.refreshCurrentUser();
       } else if (call.method == kWindowGetScreenList) {
         return jsonEncode(
             (await window_size.getScreenList()).map(screenToMap).toList());
@@ -819,7 +1003,6 @@ class _DesktopHomePageState extends State<DesktopHomePage>
           isTcpTunneling: call.arguments['isTcpTunneling'],
           isRDP: call.arguments['isRDP'],
           password: call.arguments['password'],
-          forceRelay: call.arguments['forceRelay'],
           connToken: call.arguments['connToken'],
           loginMethod: call.arguments['loginMethod'] ?? '',
         );

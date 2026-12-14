@@ -214,6 +214,18 @@ void main() {
   Set<String> idSet(Iterable<KeyboardShortcutActionGroup> groups) =>
       {for (final e in allActionEntries(groups)) e.id};
 
+  test('retired display removal is absent from the menu and saved bindings', () {
+    const removed = 'plug_out_all_virtual_displays';
+    final actions = idSet(kKeyboardShortcutActionGroups);
+    expect(actions, isNot(contains(removed)));
+    expect(actions, contains(kShortcutActionSwitchDisplayNext));
+    final bindings = shortcutBindingMapsFrom([
+      for (final action in [removed, kShortcutActionSwitchDisplayNext])
+        {'action': action, 'mods': ['ctrl'], 'key': 'm'},
+    ]);
+    expect(bindings.map((b) => b['action']), [kShortcutActionSwitchDisplayNext]);
+  });
+
   test('filterKeyboardShortcutActionGroupsForPlatform strips desktop-only', () {
     final groups = filterKeyboardShortcutActionGroupsForPlatform(
       capabilities(

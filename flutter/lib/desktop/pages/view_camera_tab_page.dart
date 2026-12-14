@@ -6,7 +6,6 @@ import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
-import 'package:flutter_hbb/common/widgets/dialog.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/input_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
@@ -81,12 +80,6 @@ class _ViewCameraTabPageState extends State<ViewCameraTabPage> {
         selectedIcon: selectedIcon,
         unselectedIcon: unselectedIcon,
         onTabCloseButton: () async {
-          if (await desktopTryShowTabAuditDialogCloseCancelled(
-            id: peerId!,
-            tabController: tabController,
-          )) {
-            return;
-          }
           tabController.closeBy(peerId!);
         },
         page: ViewCameraPage(
@@ -101,8 +94,6 @@ class _ViewCameraTabPageState extends State<ViewCameraTabPage> {
           toolbarState: ToolbarState(),
           tabController: tabController,
           connToken: params['connToken'],
-          forceRelay: params['forceRelay'],
-          isSharedPassword: params['isSharedPassword'],
         ),
       ));
       _update_remote_count();
@@ -298,12 +289,6 @@ class _ViewCameraTabPageState extends State<ViewCameraTabPage> {
           style: style,
         ),
         proc: () async {
-          if (await desktopTryShowTabAuditDialogCloseCancelled(
-            id: key,
-            tabController: tabController,
-          )) {
-            return;
-          }
           tabController.closeBy(key);
           cancelFunc();
         },
@@ -356,14 +341,6 @@ class _ViewCameraTabPageState extends State<ViewCameraTabPage> {
 
   Future<bool> handleWindowCloseButton() async {
     final connLength = tabController.length;
-    if (connLength == 1) {
-      if (await desktopTryShowTabAuditDialogCloseCancelled(
-        id: tabController.state.value.tabs[0].key,
-        tabController: tabController,
-      )) {
-        return false;
-      }
-    }
     if (connLength <= 1) {
       tabController.clear();
       return true;
@@ -418,12 +395,6 @@ class _ViewCameraTabPageState extends State<ViewCameraTabPage> {
         selectedIcon: selectedIcon,
         unselectedIcon: unselectedIcon,
         onTabCloseButton: () async {
-          if (await desktopTryShowTabAuditDialogCloseCancelled(
-            id: id,
-            tabController: tabController,
-          )) {
-            return;
-          }
           tabController.closeBy(id);
         },
         page: ViewCameraPage(
@@ -438,8 +409,6 @@ class _ViewCameraTabPageState extends State<ViewCameraTabPage> {
           toolbarState: ToolbarState(),
           tabController: tabController,
           connToken: args['connToken'],
-          forceRelay: args['forceRelay'],
-          isSharedPassword: args['isSharedPassword'],
         ),
       ));
     } else if (call.method == kWindowDisableGrabKeyboard) {
