@@ -14,12 +14,15 @@ import 'package:flutter_hbb/common/widgets/keyboard_shortcuts/page_body.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_keyboard_shortcuts_page.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_tab_page.dart';
 import 'package:flutter_hbb/desktop/widgets/remote_toolbar.dart';
-import 'package:flutter_hbb/mobile/widgets/dialog.dart';
+import 'package:flutter_hbb/desktop/widgets/desktop_choice_row.dart';
+import 'package:flutter_hbb/desktop/widgets/windows_desktop.dart';
+import 'package:flutter_hbb/desktop/widgets/windows_settings.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/printer_model.dart';
 import 'package:flutter_hbb/models/server_model.dart';
 import 'package:flutter_hbb/models/shortcut_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
+import 'package:flutter_hbb/models/stream_quality.dart';
 import 'package:get/get.dart';
 import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -255,12 +258,16 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
   @override
   Widget build(BuildContext context) {
     super.build(context);
-    return Scaffold(
-      backgroundColor: Theme.of(context).colorScheme.background,
+    final page = Scaffold(
+      backgroundColor: isWindows
+          ? WindowsDesktop.canvas(context)
+          : Theme.of(context).colorScheme.background,
       body: _buildBlock(
         children: <Widget>[
           SizedBox(
-            width: _kTabWidth,
+            width: isWindows
+                ? (SettingsNavigationItem.isCompact(context) ? 48 : 120)
+                : _kTabWidth,
             child: Column(
               children: [
                 _header(context),
@@ -282,9 +289,24 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
         ],
       ),
     );
+    return isWindows ? WindowsDesktop(child: page) : page;
   }
 
   Widget _header(BuildContext context) {
+    if (isWindows) {
+      return SizedBox(
+        height: 38,
+        child: SettingsNavigationItem.isCompact(context)
+            ? const Center(child: Icon(Icons.settings_outlined, size: 18))
+            : Align(
+                alignment: Alignment.centerLeft,
+                child: Text(translate('Settings'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600))
+                    .marginOnly(left: 17)),
+      );
+    }
     final settingsText = Text(
       translate('Settings'),
       textAlign: TextAlign.left,
@@ -334,20 +356,27 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
   Widget _listItem({required _TabInfo tab}) {
     return Obx(() {
       bool selected = tab.key == selectedTab.value;
+      void selectTab() {
+        if (selectedTab.value == tab.key) return;
+        final index = DesktopSettingPage.tabKeys.indexOf(tab.key);
+        if (index < 0) return;
+        controller.jumpToPage(index);
+        selectedTab.value = tab.key;
+      }
+
+      if (isWindows) {
+        return SettingsNavigationItem(
+          label: translate(tab.label),
+          icon: selected ? tab.selected : tab.unselected,
+          selected: selected,
+          onTap: selectTab,
+        );
+      }
       return SizedBox(
         width: _kTabWidth,
         height: _kTabHeight,
         child: InkWell(
-          onTap: () {
-            if (selectedTab.value != tab.key) {
-              int index = DesktopSettingPage.tabKeys.indexOf(tab.key);
-              if (index == -1) {
-                return;
-              }
-              controller.jumpToPage(index);
-            }
-            selectedTab.value = tab.key;
-          },
+          onTap: selectTab,
           child: Row(children: [
             Container(
               width: 4,
@@ -453,6 +482,19 @@ class _GeneralState extends State<_General> {
     }
 
     final isOptFixed = isOptionFixed(kCommConfKeyTheme);
+    if (isWindows) {
+      return DesktopChoiceRow<String>(
+        title: translate('Theme'),
+        selected: current,
+        choices: const ['light', 'dark', 'system'],
+        label: (value) => translate(const {
+          'light': 'Light',
+          'dark': 'Dark',
+          'system': 'Follow System',
+        }[value]!),
+        onChanged: isOptFixed ? null : onChanged,
+      ).marginOnly(top: 15, right: 15);
+    }
     return _Card(title: 'Theme', children: [
       _Radio<String>(context,
           value: 'light',
@@ -715,7 +757,7 @@ class _GeneralState extends State<_General> {
     }
 
     builder(devices, currentDevice, setDevice) {
-      final child = ComboBox(
+      final child = _settingsComboBox(
         keys: devices,
         values: devices,
         initialKey: currentDevice,
@@ -844,7 +886,7 @@ class _GeneralState extends State<_General> {
         currentKey = defaultOptionLang;
       }
       final isOptFixed = isOptionFixed(kCommConfKeyLang);
-      return ComboBox(
+      return _settingsComboBox(
         keys: keys,
         values: values,
         initialKey: currentKey,
@@ -1075,7 +1117,7 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
       }
 
       return _Card(title: 'Permissions', children: [
-        ComboBox(
+        _settingsComboBox(
             keys: [
               defaultOptionAccessMode,
               'full',
@@ -1205,7 +1247,7 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
               .map((value) => GestureDetector(
                     child: Row(
                       children: [
-                        Radio(
+                        _settingsRadio(
                             value: value,
                             groupValue: model.temporaryPasswordLength,
                             onChanged: onChanged),
@@ -1267,7 +1309,7 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
 
           final isApproveModeFixed = isOptionFixed(kOptionApproveMode);
           return _Card(title: 'Password', children: [
-            ComboBox(
+            _settingsComboBox(
               enabled: !locked && !isApproveModeFixed,
               keys: modeKeys,
               values: modeValues,
@@ -1377,10 +1419,12 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
                       FilteringTextInputFormatter.allow(RegExp(
                           r'^([0-9]|[1-9]\d|[1-9]\d{2}|[1-9]\d{3}|[1-5]\d{4}|6[0-4]\d{3}|65[0-4]\d{2}|655[0-2]\d|6553[0-5])$')),
                     ],
-                    decoration: const InputDecoration(
+                    decoration: InputDecoration(
                       hintText: '21118',
-                      contentPadding:
-                          EdgeInsets.symmetric(vertical: 12, horizontal: 12),
+                      contentPadding: isWindows
+                          ? null
+                          : const EdgeInsets.symmetric(
+                              vertical: 12, horizontal: 12),
                     ),
                   ).workaroundFreezeLinuxMint().marginOnly(right: 15),
                 ),
@@ -1580,10 +1624,12 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
                     FilteringTextInputFormatter.allow(RegExp(
                         r'^([0-9]|[1-9]\d|[1-9]\d{2}|[1-9]\d{3}|[1-5]\d{4}|6[0-4]\d{3}|65[0-4]\d{2}|655[0-2]\d|6553[0-5])$')),
                   ],
-                  decoration: const InputDecoration(
+                  decoration: InputDecoration(
                     hintText: '10',
-                    contentPadding:
-                        EdgeInsets.symmetric(vertical: 12, horizontal: 12),
+                    contentPadding: isWindows
+                        ? null
+                        : const EdgeInsets.symmetric(
+                            vertical: 12, horizontal: 12),
                   ),
                 ).workaroundFreezeLinuxMint().marginOnly(right: 15),
               ),
@@ -1673,10 +1719,15 @@ class _DisplayState extends State<_Display> {
   Widget build(BuildContext context) {
     final scrollController = ScrollController();
     return ListView(controller: scrollController, children: [
-      viewStyle(context),
-      scrollStyle(context),
-      imageQuality(context),
-      codec(context),
+      if (isWindows) ...[
+        streamSettings(),
+        _Card(title: 'Display', children: [viewStyle(context), scrollStyle(context)]),
+      ] else ...[
+        viewStyle(context),
+        scrollStyle(context),
+        imageQuality(context),
+        codec(context),
+      ],
       if (isDesktop) trackpadSpeed(context),
       if (shouldShowKeyboardModeSetting()) keyboardMode(),
       if (!isWeb) privacyModeImpl(context),
@@ -1692,6 +1743,17 @@ class _DisplayState extends State<_Display> {
     }
 
     final groupValue = bind.mainGetUserDefaultOption(key: kOptionViewStyle);
+    if (isWindows) {
+      return DesktopChoiceRow<String>(
+        title: translate('Default View Style'),
+        selected: groupValue,
+        choices: const [kRemoteViewStyleOriginal, kRemoteViewStyleAdaptive],
+        label: (value) => translate(value == kRemoteViewStyleOriginal
+            ? 'Scale original'
+            : 'Scale adaptive'),
+        onChanged: isOptFixed ? null : onChanged,
+      );
+    }
     return _Card(title: 'Default View Style', children: [
       _Radio(context,
           value: kRemoteViewStyleOriginal,
@@ -1722,6 +1784,35 @@ class _DisplayState extends State<_Display> {
       setState(() {});
     }
 
+    Widget edgeControl() => Offstage(
+          offstage: groupValue != kRemoteScrollStyleEdge,
+          child: EdgeThicknessControl(
+            value: double.tryParse(bind.mainGetUserDefaultOption(
+                    key: kOptionEdgeScrollEdgeThickness)) ??
+                100.0,
+            onChanged: isOptionFixed(kOptionEdgeScrollEdgeThickness)
+                ? null
+                : onEdgeScrollEdgeThicknessChanged,
+          ),
+        );
+
+    if (isWindows) {
+      const labels = {
+        kRemoteScrollStyleAuto: 'ScrollAuto',
+        kRemoteScrollStyleBar: 'Scrollbar',
+        kRemoteScrollStyleEdge: 'ScrollEdge',
+      };
+      return Column(children: [
+        DesktopChoiceRow<String>(
+          title: translate('Default Scroll Style'),
+          selected: groupValue,
+          choices: labels.keys,
+          label: (value) => translate(labels[value]!),
+          onChanged: isOptFixed ? null : onChanged,
+        ),
+        edgeControl(),
+      ]);
+    }
     return _Card(title: 'Default Scroll Style', children: [
       _Radio(context,
           value: kRemoteScrollStyleAuto,
@@ -1739,18 +1830,61 @@ class _DisplayState extends State<_Display> {
             groupValue: groupValue,
             label: 'ScrollEdge',
             onChanged: isOptFixed ? null : onChanged),
-        Offstage(
-            offstage: groupValue != kRemoteScrollStyleEdge,
-            child: EdgeThicknessControl(
-              value: double.tryParse(bind.mainGetUserDefaultOption(
-                      key: kOptionEdgeScrollEdgeThickness)) ??
-                  100.0,
-              onChanged: isOptionFixed(kOptionEdgeScrollEdgeThickness)
-                  ? null
-                  : onEdgeScrollEdgeThicknessChanged,
-            )),
+        edgeControl(),
       ],
     ]);
+  }
+
+  Widget streamSettings() {
+    String read(String key) => bind.mainGetUserDefaultOption(key: key);
+    final quality = StreamQuality.fromSaved(read(kOptionImageQuality),
+        double.tryParse(read(customQualityKey))?.toInt());
+    final fps = StreamFrameRate.fromSaved(read(targetFpsKey));
+
+    Future<void> setQuality(StreamQuality next) async {
+      if (next.percent != null) {
+        await bind.mainSetUserDefaultOption(
+            key: customQualityKey, value: next.percent.toString());
+      }
+      if (next.mode != quality.mode) {
+        await bind.mainSetUserDefaultOption(
+            key: kOptionImageQuality, value: next.mode);
+      }
+      if (mounted) setState(() {});
+    }
+
+    return _Card(
+      title: 'Default Image Quality',
+      title_suffix: [
+        if (!isOptionFixed(kOptionCodecPreference))
+          Text(translate('Automatic codec selection'),
+              style: Theme.of(context).textTheme.bodySmall),
+      ],
+      children: [
+        DesktopChoiceRow<StreamQuality>(
+          title: translate('Image Quality'),
+          selected: quality,
+          choices: quality.choices(extended: !isOptionFixed(customQualityKey)),
+          label: (item) => item.displayName(translate),
+          onChanged: isOptionFixed(kOptionImageQuality) ? null : setQuality,
+        ),
+        DesktopChoiceRow<int>(
+          title: translate('FPS'),
+          selected: fps,
+          choices: StreamFrameRate.choices(fps),
+          label: (item) => item.toString(),
+          onChanged: isOptionFixed(targetFpsKey)
+              ? null
+              : (value) async {
+                  await bind.mainSetUserDefaultOption(
+                      key: targetFpsKey, value: value.toString());
+                  if (mounted) setState(() {});
+                },
+        ),
+        otherRow('True color (4:4:4)', kOptionI444),
+        otherRow('Fixed frame rate', kOptionFixedFps),
+      ],
+    );
   }
 
   Widget imageQuality(BuildContext context) {
@@ -1812,7 +1946,7 @@ class _DisplayState extends State<_Display> {
 
   Widget keyboardMode() {
     return _Card(title: 'Keyboard mode', children: [
-      ComboBox(
+      _settingsComboBox(
         keys: [kKeyMapMode, kKeyTranslateMode, kKeyLegacyMode],
         values: [
           translate('Map mode'),
@@ -1934,6 +2068,13 @@ class _DisplayState extends State<_Display> {
       setState(() {});
     }
 
+    if (isWindows) {
+      return SettingSwitch(
+        label: translate(label),
+        value: value,
+        onChanged: isOptFixed ? null : onChanged,
+      );
+    }
     return GestureDetector(
         child: Row(
           children: [
@@ -1950,8 +2091,10 @@ class _DisplayState extends State<_Display> {
   }
 
   Widget other(BuildContext context) {
-    final children =
-        otherDefaultSettings().map((e) => otherRow(e.$1, e.$2)).toList();
+    final children = otherDefaultSettings()
+        .where((item) => !isWindows || item.$2 != kOptionI444)
+        .map((e) => otherRow(e.$1, e.$2))
+        .toList();
     return _Card(title: 'Other Default Options', children: children);
   }
 }
@@ -2132,7 +2275,7 @@ class __PrinterState extends State<_Printer> {
           label: 'use-the-selected-printer-tip',
           onChanged: onRadioChanged),
       if (printerOptions.printerNames.isNotEmpty)
-        ComboBox(
+        _settingsComboBox(
           initialKey: printerOptions.printerName,
           keys: printerOptions.printerNames,
           values: printerOptions.printerNames,
@@ -2259,11 +2402,51 @@ class _AboutState extends State<_About> {
 
 //#region components
 
+Widget _settingsComboBox({
+  required List<String> keys,
+  required List<String> values,
+  required String initialKey,
+  required ValueChanged<String> onChanged,
+  bool enabled = true,
+}) {
+  if (!isWindows) {
+    return ComboBox(
+      keys: keys,
+      values: values,
+      initialKey: initialKey,
+      onChanged: onChanged,
+      enabled: enabled,
+    );
+  }
+
+  final index = keys.indexOf(initialKey);
+  final selected = (index < 0 ? 0 : index).obs;
+  return Obx(() => SettingsDropdown(
+        labels: values,
+        selected: selected.value,
+        onChanged: enabled
+            ? (next) {
+                if (next == selected.value) return;
+                selected.value = next;
+                onChanged(keys[next]);
+              }
+            : null,
+      )).marginOnly(bottom: 4);
+}
+
+
 // ignore: non_constant_identifier_names
 Widget _Card(
     {required String title,
     required List<Widget> children,
     List<Widget>? title_suffix}) {
+  if (isWindows) {
+    return SettingsSection(
+      title: translate(title),
+      actions: title_suffix,
+      children: children,
+    );
+  }
   return Row(
     children: [
       Flexible(
@@ -2342,6 +2525,15 @@ Widget _OptionCheckBox(
     enabled = false;
   }
 
+  if (isWindows) {
+    return Obx(() => SettingSwitch(
+          label: translate(label),
+          value: ref.value,
+          leading: ref.value ? checkedIcon : null,
+          trailing: trailing,
+          onChanged: enabled && !isOptFixed ? onChanged : null,
+        ));
+  }
   return GestureDetector(
     child: Obx(
       () => Row(
@@ -2382,6 +2574,17 @@ Widget _OptionCheckBox(
   );
 }
 
+Widget _settingsRadio<T>({
+  required T value,
+  required T? groupValue,
+  required ValueChanged<T?>? onChanged,
+}) {
+  final radio = Radio<T>(
+      value: value, groupValue: groupValue, onChanged: onChanged);
+  if (!isWindows) return radio;
+  return SizedBox.square(dimension: 26, child: FittedBox(child: radio));
+}
+
 // ignore: non_constant_identifier_names
 Widget _Radio<T>(BuildContext context,
     {required T value,
@@ -2399,12 +2602,13 @@ Widget _Radio<T>(BuildContext context,
   return GestureDetector(
     child: Row(
       children: [
-        Radio<T>(value: value, groupValue: groupValue, onChanged: onChange2),
+        _settingsRadio<T>(
+            value: value, groupValue: groupValue, onChanged: onChange2),
         Expanded(
           child: Text(translate(label),
                   overflow: autoNewLine ? null : TextOverflow.ellipsis,
                   style: TextStyle(
-                      fontSize: _kContentFontSize,
+                      fontSize: isWindows ? 12 : _kContentFontSize,
                       color: disabledTextColor(context, onChange2 != null)))
               .marginOnly(left: 5),
         ),
@@ -2643,6 +2847,32 @@ Widget _lock(
   String label,
   Function() onUnlock,
 ) {
+  Future<void> unlock() async {
+    final unlockPin = bind.mainGetUnlockPin();
+    if (unlockPin.isEmpty || isUnlockPinDisabled()) {
+      bool checked = await callMainCheckSuperUserPermission();
+      if (checked) {
+        onUnlock();
+      }
+    } else {
+      checkUnlockPinDialog(unlockPin, onUnlock);
+    }
+  }
+
+  if (isWindows) {
+    if (!locked) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 10, 16, 0),
+      child: Align(
+        alignment: AlignmentDirectional.centerStart,
+        child: OutlinedButton.icon(
+          icon: const Icon(Icons.security_sharp, size: 15),
+          label: Text(translate(label)),
+          onPressed: unlock,
+        ),
+      ),
+    );
+  }
   return Offstage(
       offstage: !locked,
       child: Row(
@@ -2663,17 +2893,7 @@ Widget _lock(
                             ),
                             Text(translate(label)).marginOnly(left: 5),
                           ]).marginSymmetric(vertical: 2)),
-                  onPressed: () async {
-                    final unlockPin = bind.mainGetUnlockPin();
-                    if (unlockPin.isEmpty || isUnlockPinDisabled()) {
-                      bool checked = await callMainCheckSuperUserPermission();
-                      if (checked) {
-                        onUnlock();
-                      }
-                    } else {
-                      checkUnlockPinDialog(unlockPin, onUnlock);
-                    }
-                  },
+                  onPressed: unlock,
                 ).marginSymmetric(horizontal: 2, vertical: 4),
               ).marginOnly(left: _kCardLeftMargin),
             ).marginOnly(top: 10),

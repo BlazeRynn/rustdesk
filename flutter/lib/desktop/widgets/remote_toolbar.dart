@@ -9,6 +9,7 @@ import 'package:flutter_hbb/common/widgets/keyboard_shortcuts/display.dart';
 import 'package:flutter_hbb/common/widgets/toolbar.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
+import 'package:flutter_hbb/models/stream_quality.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:get/get.dart';
@@ -21,6 +22,7 @@ import '../../common.dart';
 import '../../models/model.dart';
 import '../../models/platform_model.dart';
 import '../../common/shared_state.dart';
+import 'windows_desktop.dart';
 import './popup_menu.dart';
 import './kb_layout_type_chooser.dart';
 import 'package:flutter_hbb/utils/scale.dart';
@@ -336,27 +338,50 @@ class _ToolbarTheme {
   static const double height = 20.0;
   static const double dividerHeight = 12.0;
 
-  static const double buttonSize = 32;
+  static final double buttonSize = isWindows ? 25 : 32;
   static const double buttonHMargin = 2;
-  static const double buttonVMargin = 6;
-  static const double iconRadius = 8;
-  static const double elevation = 3;
+  static final double buttonVMargin = isWindows ? 3 : 6;
+  static final double iconRadius = isWindows ? 5 : 8;
+  static final double elevation = isWindows ? 1 : 3;
 
   static double dividerSpaceToAction = isWindows ? 8 : 14;
 
   static double menuBorderRadius = isWindows ? 5.0 : 7.0;
   static EdgeInsets menuPadding = isWindows
-      ? EdgeInsets.fromLTRB(4, 12, 4, 12)
+      ? const EdgeInsets.all(5)
       : EdgeInsets.fromLTRB(6, 14, 6, 14);
   static const double menuButtonBorderRadius = 3.0;
 
+  static Color glyph(BuildContext context, Color color, bool hover) {
+    if (!isWindows) return Colors.white;
+    if (color == redColor) {
+      return hover ? Colors.white : Theme.of(context).colorScheme.error;
+    }
+    if (color == inactiveColor) {
+      return Theme.of(context).colorScheme.onSurface.withOpacity(.55);
+    }
+    return WindowsDesktop.accent(context);
+  }
+
+  static Color background(BuildContext context, Color color, Color hoverColor,
+      bool hover, bool customIcon) {
+    if (!isWindows || customIcon) return hover ? hoverColor : color;
+    if (!hover) return Colors.transparent;
+    return color == redColor
+        ? const Color(0xffc42b1c)
+        : WindowsDesktop.accent(context).withOpacity(.12);
+  }
+
   static Color borderColor(BuildContext context) =>
-      MyTheme.color(context).border3 ?? MyTheme.border;
+      isWindows
+          ? WindowsDesktop.line(context)
+          : MyTheme.color(context).border3 ?? MyTheme.border;
 
   static Color? dividerColor(BuildContext context) =>
       MyTheme.color(context).divider;
 
   static MenuStyle defaultMenuStyle(BuildContext context) => MenuStyle(
+        elevation: isWindows ? const WidgetStatePropertyAll(2) : null,
         side: MaterialStateProperty.all(BorderSide(
           width: 1,
           color: borderColor(context),
@@ -912,9 +937,14 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
     return Theme.of(context).copyWith(
       menuButtonTheme: MenuButtonThemeData(
         style: ButtonStyle(
-          minimumSize: MaterialStatePropertyAll(Size(64, 32)),
+          minimumSize: MaterialStatePropertyAll(Size(64, isWindows ? 26 : 32)),
+          tapTargetSize: isWindows ? MaterialTapTargetSize.shrinkWrap : null,
           textStyle: MaterialStatePropertyAll(
-            TextStyle(fontWeight: FontWeight.normal),
+            isWindows
+                ? const TextStyle(
+                    fontSize: 12, fontFamily: 'Segoe UI',
+                    fontFamilyFallback: ['Microsoft YaHei UI', 'Microsoft YaHei'])
+                : const TextStyle(fontWeight: FontWeight.normal),
           ),
           shape: MaterialStatePropertyAll(RoundedRectangleBorder(
               borderRadius:
@@ -1764,11 +1794,18 @@ class _DisplayMenuState extends State<_DisplayMenu> {
     final colorScheme = Theme.of(context).colorScheme;
     menuChildrenGetter(_IconSubmenuButtonState state) {
       final menuChildren = <Widget>[
+        if (usesStreamPresets(ffi)) ...[
+          streamQuality(),
+          if (versionCmp(pi.version, '1.2.0') >= 0) frameRate(),
+          const Divider(),
+        ],
         _screenAdjustor.adjustWindow(context),
         viewStyle(customPercent: _customPercent),
         scrollStyle(state, colorScheme),
-        imageQuality(),
-        codec(),
+        if (!usesStreamPresets(ffi)) ...[
+          imageQuality(),
+          codec(),
+        ],
         if (ffi.connType == ConnType.defaultConn)
           _ResolutionsMenu(
             id: widget.id,
@@ -1962,6 +1999,60 @@ class _DisplayMenuState extends State<_DisplayMenu> {
             Divider(),
           ]));
     });
+  }
+
+  Widget streamQuality() {
+    return futureBuilder(
+        future: toolbarStreamQuality(ffi),
+        hasData: (data) {
+          final choices = data as List<TRadioMenu<StreamQuality>>;
+          final selected = choices.first.groupValue.displayName(translate);
+          return _SubmenuButton(
+            ffi: ffi,
+            child: Text('${translate('Image Quality')}  ·  $selected'),
+            menuChildren: [
+              for (final item in choices)
+                RdoMenuButton<StreamQuality>(
+                  value: item.value,
+                  groupValue: item.groupValue,
+                  onChanged: item.onChanged,
+                  child: item.child,
+                  ffi: ffi,
+                ),
+            ],
+          );
+        });
+  }
+
+  Widget frameRate() {
+    final sessionId = ffi.sessionId;
+    final locked = isOptionFixed(targetFpsKey);
+    return futureBuilder(
+        future: bind.sessionGetOption(sessionId: sessionId, arg: targetFpsKey)
+            .then(StreamFrameRate.fromSaved),
+        hasData: (data) {
+          final current = data as int;
+          return _SubmenuButton(
+            ffi: ffi,
+            child: Text('${translate('FPS')}  ·  $current FPS'),
+            menuChildren: [
+              for (final fps in StreamFrameRate.choices(current))
+                RdoMenuButton<int>(
+                  value: fps,
+                  groupValue: current,
+                  onChanged: locked
+                      ? null
+                      : (value) async {
+                          if (value == null || value == current) return;
+                          await bind.sessionSetCustomFps(
+                              sessionId: sessionId, fps: value);
+                        },
+                  child: Text('$fps FPS'),
+                  ffi: ffi,
+                ),
+            ],
+          );
+        });
   }
 
   imageQuality() {
@@ -3057,7 +3148,8 @@ class _IconMenuButtonState extends State<_IconMenuButton> {
     final icon = widget.icon ??
         SvgPicture.asset(
           widget.assetName!,
-          colorFilter: ColorFilter.mode(Colors.white, BlendMode.srcIn),
+          colorFilter: ColorFilter.mode(
+              _ToolbarTheme.glyph(context, widget.color, hover), BlendMode.srcIn),
           width: _ToolbarTheme.buttonSize,
           height: _ToolbarTheme.buttonSize,
         );
@@ -3081,7 +3173,8 @@ class _IconMenuButtonState extends State<_IconMenuButton> {
                     decoration: BoxDecoration(
                       borderRadius:
                           BorderRadius.circular(_ToolbarTheme.iconRadius),
-                      color: hover ? widget.hoverColor : widget.color,
+                      color: _ToolbarTheme.background(context, widget.color,
+                          widget.hoverColor, hover, widget.icon != null),
                     ),
                     child: icon)),
           )),
@@ -3142,7 +3235,8 @@ class _IconSubmenuButtonState extends State<_IconSubmenuButton> {
     final icon = widget.icon ??
         SvgPicture.asset(
           widget.svg!,
-          colorFilter: ColorFilter.mode(Colors.white, BlendMode.srcIn),
+          colorFilter: ColorFilter.mode(
+              _ToolbarTheme.glyph(context, widget.color, hover), BlendMode.srcIn),
           width: _ToolbarTheme.buttonSize,
           height: _ToolbarTheme.buttonSize,
         );
@@ -3164,7 +3258,8 @@ class _IconSubmenuButtonState extends State<_IconSubmenuButton> {
                         decoration: BoxDecoration(
                           borderRadius:
                               BorderRadius.circular(_ToolbarTheme.iconRadius),
-                          color: hover ? widget.hoverColor : widget.color,
+                        color: _ToolbarTheme.background(context, widget.color,
+                            widget.hoverColor, hover, widget.icon != null),
                         ),
                         child: icon))),
             menuChildren: widget
