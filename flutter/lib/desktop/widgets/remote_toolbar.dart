@@ -22,6 +22,7 @@ import '../../common.dart';
 import '../../models/model.dart';
 import '../../models/platform_model.dart';
 import '../../common/shared_state.dart';
+import 'auto_hide_toolbar.dart';
 import 'windows_desktop.dart';
 import './popup_menu.dart';
 import './kb_layout_type_chooser.dart';
@@ -519,6 +520,8 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
   RxBool get collapse => widget.state.collapse;
   RxBool get hide => widget.state.hide;
   bool get pin => widget.state.pin;
+  late final bool _singleRow =
+      isWindows && widget.ffi.connType == ConnType.defaultConn;
 
   PeerInfo get pi => widget.ffi.ffiModel.pi;
   FfiModel get ffiModel => widget.ffi.ffiModel;
@@ -670,6 +673,7 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
       widget.state.init(widget.ffi.sessionId);
     });
 
+    if (_singleRow) return;
     _debouncerHide = Debouncer<int>(
       Duration(milliseconds: 5000),
       onChanged: _debouncerHideProc,
@@ -703,7 +707,10 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
   @override
   dispose() {
     ++_dockingOptionSyncSerial;
-    widget.onEnterOrLeaveImageCleaner(identityHashCode(this));
+    if (!_singleRow) {
+      _debouncerHide.cancel();
+      widget.onEnterOrLeaveImageCleaner(identityHashCode(this));
+    }
     super.dispose();
   }
 
@@ -737,9 +744,19 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
         alignment: _alignmentForEdge(edge, _fraction.value),
         child: KeyedSubtree(
           key: _toolbarKey,
-          child: collapse.isFalse
-              ? _buildToolbar(context, edge, isHorizontal)
-              : _buildDraggableCollapse(context, edge, isHorizontal),
+          child: _singleRow
+              ? AutoHideToolbar(
+                  horizontal: isHorizontal,
+                  collapsed: collapse.value,
+                  pinned: pin,
+                  dragging: _dragging.value,
+                  onCollapse: (value) => collapse.value = value,
+                  builder: (context) =>
+                      _buildToolbar(context, edge, isHorizontal),
+                )
+              : collapse.isFalse
+                  ? _buildToolbar(context, edge, isHorizontal)
+                  : _buildDraggableCollapse(context, edge, isHorizontal),
         ),
       );
 
@@ -790,17 +807,19 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
   Widget _buildDraggableCollapse(
       BuildContext context, _ToolbarEdge edge, bool isHorizontal) {
     return Obx(() {
-      if (collapse.isFalse && _dragging.isFalse) {
+      if (!_singleRow && collapse.isFalse && _dragging.isFalse) {
         triggerAutoHide();
       }
       final borderRadius = _collapseHandleBorderRadius(edge);
       return Offstage(
         offstage: _dragging.isTrue,
         child: Material(
-          elevation: _ToolbarTheme.elevation,
+          elevation: _singleRow ? 0 : _ToolbarTheme.elevation,
+          color: _singleRow ? Colors.transparent : null,
           shadowColor: MyTheme.color(context).shadow,
           borderRadius: borderRadius,
           child: _DraggableShowHide(
+            inline: _singleRow,
             id: widget.id,
             ffi: widget.ffi,
             sessionId: widget.ffi.sessionId,
@@ -881,6 +900,12 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
       toolbarItems.add(_VoiceCallMenu(id: widget.id, ffi: widget.ffi));
     }
     if (!isWeb) toolbarItems.add(_RecordMenu());
+    if (_singleRow) {
+      toolbarItems.add(isHorizontal
+          ? const SizedBox(height: 16, child: VerticalDivider(width: 9))
+          : const SizedBox(width: 16, child: Divider(height: 9)));
+      toolbarItems.add(_buildDraggableCollapse(context, edge, isHorizontal));
+    }
     toolbarItems.add(_CloseMenu(id: widget.id, ffi: widget.ffi));
     final toolbarBorderRadius = BorderRadius.all(Radius.circular(4.0));
     // innerAxis: how the toolbar icons themselves flow.
@@ -919,6 +944,7 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
         ),
       ),
     );
+    if (_singleRow) return toolbarMaterial;
     final handle = _buildDraggableCollapse(context, edge, isHorizontal);
     // The handle hangs off the interior face of the toolbar (away from the
     // docked edge), centered along that face by the Flex's default cross-axis
@@ -1793,16 +1819,17 @@ class _DisplayMenuState extends State<_DisplayMenu> {
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
     menuChildrenGetter(_IconSubmenuButtonState state) {
+      final simple = usesStreamPresets(ffi);
       final menuChildren = <Widget>[
-        if (usesStreamPresets(ffi)) ...[
+        if (simple) ...[
           streamQuality(),
           if (versionCmp(pi.version, '1.2.0') >= 0) frameRate(),
           const Divider(),
         ],
         _screenAdjustor.adjustWindow(context),
         viewStyle(customPercent: _customPercent),
-        scrollStyle(state, colorScheme),
-        if (!usesStreamPresets(ffi)) ...[
+        if (!simple) ...[
+          scrollStyle(state, colorScheme),
           imageQuality(),
           codec(),
         ],
@@ -1812,8 +1839,11 @@ class _DisplayMenuState extends State<_DisplayMenu> {
             ffi: widget.ffi,
             screenAdjustor: _screenAdjustor,
           ),
+      ];
+      final more = <Widget>[
+        if (simple) scrollStyle(state, colorScheme),
         if (ffi.connType == ConnType.defaultConn) cursorToggles(),
-        Divider(),
+        const Divider(),
         toggles(),
       ];
       // privacy mode
@@ -1824,13 +1854,13 @@ class _DisplayMenuState extends State<_DisplayMenu> {
         final privacyModeList =
             toolbarPrivacyMode(privacyModeState, context, id, ffi);
         if (privacyModeList.length == 1) {
-          menuChildren.add(CkbMenuButton(
+          more.add(CkbMenuButton(
               value: privacyModeList[0].value,
               onChanged: privacyModeList[0].onChanged,
               child: privacyModeList[0].child,
               ffi: ffi));
         } else if (privacyModeList.length > 1) {
-          menuChildren.addAll([
+          more.addAll([
             Divider(),
             _SubmenuButton(
                 ffi: widget.ffi,
@@ -1844,6 +1874,12 @@ class _DisplayMenuState extends State<_DisplayMenu> {
                     .toList()),
           ]);
         }
+      }
+      if (simple) {
+        menuChildren.add(_SubmenuButton(
+            ffi: ffi, child: Text(translate('More')), menuChildren: more));
+      } else {
+        menuChildren.addAll(more);
       }
       return menuChildren;
     }
@@ -3240,10 +3276,13 @@ class _IconSubmenuButtonState extends State<_IconSubmenuButton> {
           width: _ToolbarTheme.buttonSize,
           height: _ToolbarTheme.buttonSize,
         );
+    final autoHide = AutoHideToolbar.of(context);
     final button = SizedBox(
         width: widget.width ?? _ToolbarTheme.buttonSize,
         height: _ToolbarTheme.buttonSize,
         child: SubmenuButton(
+            onOpen: autoHide?.menuOpened,
+            onClose: autoHide?.menuClosed,
             menuStyle:
                 widget.menuStyle ?? _ToolbarTheme.defaultMenuStyle(context),
             style: _ToolbarTheme.defaultMenuButtonStyle,
@@ -3396,6 +3435,7 @@ class RdoMenuButton<T> extends StatelessWidget {
 }
 
 class _DraggableShowHide extends StatefulWidget {
+  final bool inline;
   final String id;
   final FFI ffi;
   final SessionID sessionId;
@@ -3420,6 +3460,7 @@ class _DraggableShowHide extends StatefulWidget {
 
   const _DraggableShowHide({
     Key? key,
+    required this.inline,
     required this.id,
     required this.ffi,
     required this.sessionId,
@@ -3625,7 +3666,14 @@ class _DraggableShowHideState extends State<_DraggableShowHide> {
           size: 20,
           color: MyTheme.color(context).drag_indicator,
         ),
-        feedback: widget,
+        feedback: widget.inline
+            ? Material(
+                color: Colors.transparent,
+                child: Icon(widget.isHorizontal
+                    ? Icons.drag_indicator
+                    : Icons.drag_handle),
+              )
+            : widget,
         onDragStarted: () {
           widget.markDragEpoch();
           final pointerDown = _lastPointerDown;
@@ -3649,7 +3697,9 @@ class _DraggableShowHideState extends State<_DraggableShowHide> {
   @override
   Widget build(BuildContext context) {
     final ButtonStyle buttonStyle = ButtonStyle(
-      minimumSize: MaterialStateProperty.all(const Size(0, 0)),
+      minimumSize: MaterialStateProperty.all(widget.inline
+          ? Size.square(_ToolbarTheme.buttonSize)
+          : Size.zero),
       padding: MaterialStateProperty.all(EdgeInsets.zero),
     );
     final isFullscreen = stateGlobal.fullscreen;
@@ -3744,6 +3794,13 @@ class _DraggableShowHideState extends State<_DraggableShowHide> {
           })
       ],
     );
+    if (widget.inline) {
+      return SizedBox(
+        height: widget.isHorizontal ? _ToolbarTheme.buttonSize : null,
+        width: widget.isHorizontal ? null : _ToolbarTheme.buttonSize,
+        child: child,
+      );
+    }
     return TextButtonTheme(
       data: TextButtonThemeData(style: buttonStyle),
       child: Container(
