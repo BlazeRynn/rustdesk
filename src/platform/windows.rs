@@ -98,6 +98,7 @@ use windows_service::{
 use winreg::{enums::*, RegKey};
 
 mod acl;
+mod installer_firewall;
 pub(crate) mod installer_files;
 mod installer_handoff;
 mod installer_shell;
@@ -1521,6 +1522,15 @@ fn resolve_firewall_rules(
     "1"
 }
 
+fn firewall_preference() -> &'static str {
+    let ext = crate::get_app_name().to_lowercase();
+    resolve_firewall_rules(std::env::args_os().skip(1), || {
+        RegKey::predef(HKEY_CLASSES_ROOT)
+            .open_subkey(format!(".{ext}"))?
+            .get_value("FIREWALLRULES")
+    })
+}
+
 fn get_after_install(
     exe: &str,
     reg_value_start_menu_shortcuts: Option<String>,
@@ -1530,11 +1540,7 @@ fn get_after_install(
     let app_name = crate::get_app_name();
     let ext = app_name.to_lowercase();
     // Resolve the saved choice before the reinstall script deletes its registry key.
-    let firewall_rules = resolve_firewall_rules(std::env::args_os().skip(1), || {
-        RegKey::predef(HKEY_CLASSES_ROOT)
-            .open_subkey(format!(".{ext}"))?
-            .get_value("FIREWALLRULES")
-    });
+    let firewall_rules = firewall_preference();
     let nested_exe = escape_nested_cmd_ampersands(exe);
 
     // reg delete HKEY_CURRENT_USER\Software\Classes for
@@ -1584,13 +1590,10 @@ fn get_after_install(
     reg add HKEY_CLASSES_ROOT\\{ext}\\shell\\open\\command /f /ve /t REG_SZ /d \"\\\"{nested_exe}\\\" \\\"%%1\\\"\"
     reg add HKEY_CLASSES_ROOT\\.{ext} /f /v FIREWALLRULES /t REG_SZ /d \"{firewall_rules}\"
     if not \"%errorlevel%\"==\"0\" echo WARNING: Failed to save FIREWALLRULES. Continuing installation; future upgrades may use the default. 1>&2
-    if \"{firewall_rules}\"==\"1\" (
-    netsh advfirewall firewall add rule name=\"{app_name} Service\" dir=out action=allow program=\"{exe}\" enable=yes
-    netsh advfirewall firewall add rule name=\"{app_name} Service\" dir=in action=allow program=\"{exe}\" enable=yes
-    )
+    {firewall}
     {create_service}
     reg add HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System /f /v SoftwareSASGeneration /t REG_DWORD /d 1
-    ", create_service=get_create_service(&exe))
+    ", firewall=installer_firewall::install(exe, firewall_rules), create_service=get_create_service(&exe))
 }
 
 pub fn install_me(options: &str, path: String, silent: bool, debug: bool) -> ResultType<()> {
@@ -1787,6 +1790,7 @@ copy /Y \"{tmp_path}\\Uninstall {app_name}.lnk\" \"{path}\\\"
 
 pub fn run_after_install() -> ResultType<()> {
     let (_, _, _, exe) = get_install_info();
+    validate_install_value(&exe)?;
     run_cmds(
         native_after_install_commands(get_after_install(&exe, None, None, None), &exe, false)?,
         true,
@@ -1816,8 +1820,9 @@ fn get_before_uninstall(kill_self: bool) -> ResultType<String> {
     taskkill /F /IM {app_name}.exe{filter}
     reg delete HKEY_CLASSES_ROOT\\.{ext} /f
     reg delete HKEY_CLASSES_ROOT\\{ext} /f
-    netsh advfirewall firewall delete rule name=\"{app_name} Service\"
+    {firewall}
     ",
+        firewall = installer_firewall::uninstall(&app_name),
         broker_exe = WIN_TOPMOST_INJECTED_PROCESS_EXE,
     ))
 }
@@ -3377,9 +3382,11 @@ taskkill /F /IM {app_name}.exe{filter}
 {tray_shortcut_commands}
 copy /Y \"%RUSTDESK_OUTPUT_DIR%\\{app_name} Tray.lnk\" \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\\"
 {import_config}
+{firewall}
 {create_service}
     ",
         import_config = get_import_config(exe),
+        firewall = installer_firewall::install(exe, firewall_preference()),
         create_service = service_control_command("create-service-with-rollback", exe, false)?,
     );
     Ok(InstallCommands {
@@ -3458,6 +3465,7 @@ pub fn update_me(debug: bool) -> ResultType<()> {
     let app_name = crate::get_app_name();
     let src_exe = std::env::current_exe()?.to_string_lossy().to_string();
     let (subkey, path, _, exe) = get_install_info();
+    validate_install_value(&exe)?;
     let is_installed = std::fs::metadata(&exe).is_ok();
     if !is_installed {
         bail!("{} is not installed.", &app_name);
@@ -3610,6 +3618,7 @@ taskkill /F /IM {app_name}.exe{filter}
 {rename_exe}
 {remove_meta_toml}
 {restore_service_cmd}
+{firewall}
 {uninstall_printer_cmd}
 {install_printer_cmd}
 {sleep}
@@ -3618,6 +3627,11 @@ taskkill /F /IM {app_name}.exe{filter}
         copy_exe = copy_exe_cmd(&src_exe, &exe, &path)?,
         rename_exe = rename_exe_cmd(&src_exe, &path)?,
         remove_meta_toml = remove_meta_toml_cmd(is_msi.unwrap_or(true), &path),
+        firewall = if is_msi == Some(false) {
+            installer_firewall::install(&exe, firewall_preference())
+        } else {
+            String::new()
+        },
         sleep = if debug { "timeout 300" } else { "" },
     );
 
