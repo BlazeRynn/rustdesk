@@ -960,10 +960,15 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
   }
 
   ThemeData themeData() {
-    return Theme.of(context).copyWith(
+    final theme = Theme.of(context);
+    return theme.copyWith(
+      // Compact vertical density removes 8 px from each row and both menu insets.
+      visualDensity: isWindows
+          ? VisualDensity(horizontal: theme.visualDensity.horizontal)
+          : null,
       menuButtonTheme: MenuButtonThemeData(
         style: ButtonStyle(
-          minimumSize: MaterialStatePropertyAll(Size(64, isWindows ? 26 : 32)),
+          minimumSize: MaterialStatePropertyAll(Size(64, isWindows ? 30 : 32)),
           tapTargetSize: isWindows ? MaterialTapTargetSize.shrinkWrap : null,
           textStyle: MaterialStatePropertyAll(
             isWindows
