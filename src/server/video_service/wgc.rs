@@ -226,25 +226,32 @@ impl Latest {
     fn receive(
         &self,
         current: &mut Vec<u8>,
+        spare: &mut Vec<u8>,
         width: usize,
         height: usize,
         timeout: Duration,
     ) -> io::Result<()> {
         let mut slot = self.wait(timeout)?;
         slot.ready = false;
+        std::mem::swap(&mut slot.pixels, spare);
+        drop(slot);
         // Row padding is not image data. Compare to the last delivered frame,
         // since an intermediate update may have been replaced before encoding.
-        if current.len() == slot.pixels.len() {
+        if current.len() == spare.len() {
             let stride = current.len() / height;
-            if current
-                .chunks_exact(stride)
-                .zip(slot.pixels.chunks_exact(stride))
-                .all(|(a, b)| a[..width * 4] == b[..width * 4])
-            {
+            let identical = if stride == width * 4 {
+                current == spare
+            } else {
+                current
+                    .chunks_exact(stride)
+                    .zip(spare.chunks_exact(stride))
+                    .all(|(a, b)| a[..width * 4] == b[..width * 4])
+            };
+            if identical {
                 return Err(ErrorKind::WouldBlock.into());
             }
         }
-        std::mem::swap(&mut slot.pixels, current);
+        std::mem::swap(spare, current);
         Ok(())
     }
 }
@@ -254,6 +261,7 @@ struct Stream {
     latest: Arc<Latest>,
     worker: Option<JoinHandle<()>>,
     pixels: Vec<u8>,
+    spare: Vec<u8>,
     interval: i32,
 }
 
@@ -276,6 +284,7 @@ impl Stream {
             latest,
             worker: Some(worker),
             pixels: Vec::new(),
+            spare: Vec::new(),
             interval: 0,
         };
         // Keep the original DXGI capturer until WGC delivers a usable first image.
@@ -304,10 +313,13 @@ impl TraitCapturer for Backend {
     fn frame(&mut self, timeout: Duration) -> io::Result<Frame<'_>> {
         if let Self::Wgc(stream) = self {
             let m = &stream.monitor;
-            match stream
-                .latest
-                .receive(&mut stream.pixels, m.width, m.height, timeout)
-            {
+            match stream.latest.receive(
+                &mut stream.pixels,
+                &mut stream.spare,
+                m.width,
+                m.height,
+                timeout,
+            ) {
                 Ok(()) => (),
                 Err(e) if e.kind() == ErrorKind::WouldBlock => return Err(e),
                 Err(e) => {
@@ -362,21 +374,23 @@ mod tests {
     fn only_newest_image_is_delivered_and_padding_does_not_cause_repeats() {
         let queue = Latest::default();
         let mut current = Vec::new();
+        let mut spare = Vec::new();
+        let wait = Duration::from_millis(16);
         queue.publish(&mut vec![1; 12], 4);
         queue.publish(&mut vec![2; 12], 4);
-        queue.receive(&mut current, 1, 2, Duration::ZERO).unwrap();
+        queue.receive(&mut current, &mut spare, 1, 2, wait).unwrap();
         assert_eq!(current, [2; 12]);
         let mut next = current.clone();
         next[4] = 0;
         queue.publish(&mut next, 4);
         let error = queue
-            .receive(&mut current, 1, 2, Duration::ZERO)
+            .receive(&mut current, &mut spare, 1, 2, wait)
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::WouldBlock);
         let mut changed = current.clone();
         changed[6] = 3;
         queue.publish(&mut changed, 4);
-        queue.receive(&mut current, 1, 2, Duration::ZERO).unwrap();
+        queue.receive(&mut current, &mut spare, 1, 2, wait).unwrap();
         assert_eq!(current[6], 3);
     }
 
