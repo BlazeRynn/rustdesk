@@ -85,8 +85,8 @@ pub(super) struct StaticRefresh<'a> {
     repeat_no_outputs: usize,
     repeat_failures: usize,
     source_ready: bool,
-    #[cfg(all(windows, feature = "vram"))]
-    has_texture: bool,
+    #[cfg(all(windows, any(feature = "vram", all(target_arch = "x86_64", feature = "hwcodec"))))]
+    can_repeat: bool,
 }
 
 impl<'a> StaticRefresh<'a> {
@@ -138,8 +138,8 @@ impl<'a> StaticRefresh<'a> {
             repeat_no_outputs: 0,
             repeat_failures: 0,
             source_ready: false,
-            #[cfg(all(windows, feature = "vram"))]
-            has_texture: false,
+            #[cfg(all(windows, any(feature = "vram", all(target_arch = "x86_64", feature = "hwcodec"))))]
+            can_repeat: false,
         }
     }
 
@@ -148,10 +148,15 @@ impl<'a> StaticRefresh<'a> {
         self.repeat_output_limit = 0;
         self.repeat_no_outputs = 0;
         self.source_ready = false;
-        #[cfg(all(windows, feature = "vram"))]
+        #[cfg(all(windows, any(feature = "vram", all(target_arch = "x86_64", feature = "hwcodec"))))]
         {
-            self.has_texture =
-                matches!(_frame, EncodeInput::Texture((texture, 0)) if !texture.is_null());
+            self.can_repeat = match _frame {
+                #[cfg(all(target_arch = "x86_64", feature = "hwcodec"))]
+                EncodeInput::Bgra { .. } => true,
+                #[cfg(feature = "vram")]
+                EncodeInput::Texture((texture, 0)) => !texture.is_null(),
+                _ => false,
+            };
         }
     }
 
@@ -226,8 +231,8 @@ impl<'a> StaticRefresh<'a> {
         } else {
             Some(EncodeInput::YUV(yuv))
         };
-        #[cfg(all(windows, feature = "vram"))]
-        let frame = frame.or_else(|| self.has_texture.then_some(EncodeInput::Repeat));
+        #[cfg(all(windows, any(feature = "vram", all(target_arch = "x86_64", feature = "hwcodec"))))]
+        let frame = frame.or_else(|| self.can_repeat.then_some(EncodeInput::Repeat));
         if let Some(frame) = frame {
             self.sp.snapshot(|sps| {
                 if sps.has_subscribes() {

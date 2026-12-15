@@ -491,6 +491,43 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "Requires NVENC HEVC 4:4:4"]
+    fn bgra_and_repeats_encode_with_fresh_timestamps() {
+        use base::message_proto::Chroma;
+        use scrap::{
+            codec::{Encoder, Hevc444Config},
+            EncodeInput,
+        };
+        let mut encoder = Encoder::new(
+            EncoderCfg::Hevc444(Hevc444Config {
+                width: 256,
+                height: 256,
+                fps: 60,
+                quality: 20.,
+                keyframe_interval: None,
+            }),
+            true,
+        )
+        .unwrap();
+        let pixels = vec![127; 1056 * 256];
+        let bgra = || EncodeInput::Bgra {
+            data: &pixels,
+            pitch: 1056,
+        };
+        for (i, frame) in [bgra(), EncodeInput::Repeat, bgra()]
+            .into_iter()
+            .enumerate()
+        {
+            let pts = i as i64 * 17;
+            let encoded = encoder.encode_to_message(frame, pts).unwrap();
+            assert_eq!(encoded.chroma.enum_value().unwrap(), Chroma::I444);
+            let packet = &encoded.h265s().frames[0];
+            assert_eq!(packet.pts, pts);
+            assert!(!packet.data.is_empty());
+        }
+    }
+
+    #[test]
     #[ignore = "Requires an interactive Windows desktop with DirectX and WGC 4ms support"]
     fn capture_and_reconnect_on_primary_display() {
         use winapi::{

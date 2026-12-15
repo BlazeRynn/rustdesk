@@ -906,7 +906,14 @@ fn run(vs: VideoService) -> ResultType<()> {
                         }
                     }
 
-                    let frame = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?;
+                    let frame = match &frame {
+                        #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc", feature = "hwcodec"))]
+                        scrap::Frame::PixelBuffer(pixels) if cadence.active() => EncodeInput::Bgra {
+                            data: pixels.data(),
+                            pitch: pixels.data().len() / pixels.height(),
+                        },
+                        _ => frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?,
+                    };
                     static_refresh.on_frame(&frame);
                     let result = handle_one_frame(
                         display_idx,
@@ -975,14 +982,21 @@ fn run(vs: VideoService) -> ResultType<()> {
                 let flush = !fixed_fps
                     && !encoder.latency_free()
                     && repeat_encode_counter < repeat_encode_max;
-                if !yuv.is_empty() && (fixed_wgc() || flush) {
+                let repeat = if flush && !yuv.is_empty() {
+                    Some(EncodeInput::YUV(&yuv))
+                } else {
+                    None
+                };
+                #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc", feature = "hwcodec"))]
+                let repeat = repeat.or_else(|| (fixed_wgc() && encoder_warmed_up).then_some(EncodeInput::Repeat));
+                if let Some(input) = repeat {
                     if flush {
                         repeat_encode_counter += 1;
                     }
                     let send_conn_ids = handle_one_frame(
                         display_idx,
                         &sp,
-                        EncodeInput::YUV(&yuv),
+                        input,
                         ms,
                         &mut encoder,
                         recorder.clone(),

@@ -1,5 +1,4 @@
-// The existing D3D11 encoders accept NV12. Keep the full-resolution chroma
-// planes in host memory across the FFmpeg boundary, including on hybrid GPUs.
+#define NOMINMAX
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/hwcontext.h>
@@ -8,6 +7,9 @@ extern "C" {
 }
 #include <cstring>
 #include <new>
+#include <memory>
+#include <libyuv/convert_from_argb.h>
+#include "hevc444_cuda.h"
 
 namespace {
 struct Codec {
@@ -15,6 +17,7 @@ struct Codec {
     AVFrame* frame = av_frame_alloc();
     AVPacket* packet = av_packet_alloc();
     AVFrame* host = av_frame_alloc();
+    std::unique_ptr<CudaConverter> converter;
 
     ~Codec() {
         av_frame_free(&host);
@@ -46,7 +49,7 @@ void rd444_close(Codec* codec) {
     delete codec;
 }
 
-int rd444_encoder(Codec** out, int width, int height, int fps, int gop, int kbps) {
+int rd444_encoder(Codec** out, int width, int height, int fps, int gop, int kbps, int gpu) {
     auto codec = *out = new (std::nothrow) Codec;
     if (!codec) return AVERROR(ENOMEM);
     const auto* encoder = avcodec_find_encoder_by_name("hevc_nvenc");
@@ -56,6 +59,12 @@ int rd444_encoder(Codec** out, int width, int height, int fps, int gop, int kbps
     c->width = width;
     c->height = height;
     c->pix_fmt = AV_PIX_FMT_YUV444P;
+    if (gpu) {
+        codec->converter.reset(new (std::nothrow) CudaConverter);
+        if (!codec->converter) return AVERROR(ENOMEM);
+        rc = codec->converter->init(c);
+        if (rc < 0) return rc;
+    }
     c->colorspace = AVCOL_SPC_SMPTE170M;
     c->color_range = AVCOL_RANGE_MPEG;
     c->time_base = {1, 1000};
@@ -77,24 +86,54 @@ int rd444_encoder(Codec** out, int width, int height, int fps, int gop, int kbps
     return avcodec_open2(c, encoder, nullptr);
 }
 
-int rd444_encode(Codec* codec, const uint8_t* yuv, int64_t pts, int kbps,
+static int prepare_bgra(Codec* codec, const uint8_t* bgra, int stride) {
+    auto frame = codec->frame;
+    if (!bgra) return frame->buf[0] ? 0 : AVERROR(EINVAL);
+    auto c = codec->context;
+    // NVENC can retain a reference. Never overwrite an in-flight surface.
+    if (!av_frame_is_writable(frame)) {
+        av_frame_unref(frame);
+        if (codec->converter) {
+            int rc = av_hwframe_get_buffer(c->hw_frames_ctx, frame, 0);
+            if (rc < 0) return rc;
+        } else {
+            frame->format = c->pix_fmt;
+            frame->width = c->width;
+            frame->height = c->height;
+            int rc = av_frame_get_buffer(frame, 32);
+            if (rc < 0) return rc;
+        }
+    }
+    if (codec->converter) return codec->converter->upload(frame, bgra, stride);
+    return libyuv::ARGBToI444(bgra, stride, frame->data[0], frame->linesize[0],
+                               frame->data[1], frame->linesize[1], frame->data[2],
+                               frame->linesize[2], c->width, c->height);
+}
+
+// A positive pitch denotes BGRA. A null input repeats the last converted surface.
+int rd444_encode(Codec* codec, const uint8_t* input, int pitch, int64_t pts, int kbps,
                  const uint8_t** data, int* key) {
     auto c = codec->context;
     auto frame = codec->frame;
-    av_frame_unref(frame);
-    frame->format = AV_PIX_FMT_YUV444P;
-    frame->width = c->width;
-    frame->height = c->height;
-    frame->pts = pts;
-    int rc = av_image_fill_arrays(frame->data, frame->linesize, yuv,
+    int rc;
+    if (pitch || !input) {
+        rc = prepare_bgra(codec, input, pitch);
+    } else {
+        if (codec->converter) return AVERROR(EINVAL);
+        av_frame_unref(frame);
+        frame->format = AV_PIX_FMT_YUV444P;
+        frame->width = c->width;
+        frame->height = c->height;
+        rc = av_image_fill_arrays(frame->data, frame->linesize, input,
                                   AV_PIX_FMT_YUV444P, c->width, c->height, 1);
+    }
     if (rc < 0) return rc;
+    frame->pts = pts;
     c->bit_rate = int64_t(kbps) * 1000;
     c->rc_max_rate = c->bit_rate;
     av_packet_unref(codec->packet);
     rc = avcodec_send_frame(c, frame);
-    // A non-refcounted input is copied by FFmpeg during send_frame.
-    av_frame_unref(frame);
+    if (!frame->buf[0]) av_frame_unref(frame);
     if (rc < 0) return rc;
     rc = avcodec_receive_packet(c, codec->packet);
     if (rc < 0) return rc;

@@ -210,8 +210,10 @@ impl Frame<'_> {
 
 pub enum EncodeInput<'a> {
     YUV(&'a [u8]),
+    #[cfg(hevc444)]
+    Bgra { data: &'a [u8], pitch: usize },
     Texture((*mut c_void, usize)),
-    #[cfg(all(windows, feature = "vram"))]
+    #[cfg(any(hevc444, all(windows, feature = "vram")))]
     Repeat,
 }
 

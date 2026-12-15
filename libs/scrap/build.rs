@@ -252,6 +252,7 @@ fn main() {
     {
         println!("cargo:rustc-cfg=hevc444");
         println!("cargo:rerun-if-changed=src/common/hevc444.cpp");
+        println!("cargo:rerun-if-changed=src/common/hevc444_cuda.h");
         cc::Build::new()
             .cpp(true)
             .includes(includes)

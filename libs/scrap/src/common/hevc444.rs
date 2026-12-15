@@ -7,10 +7,19 @@ use hbb_common::{bail, log, ResultType};
 use std::{ffi::c_void, ptr, slice, sync::OnceLock};
 
 extern "C" {
-    fn rd444_encoder(out: *mut *mut c_void, w: i32, h: i32, fps: i32, gop: i32, kbps: i32) -> i32;
+    fn rd444_encoder(
+        out: *mut *mut c_void,
+        w: i32,
+        h: i32,
+        fps: i32,
+        gop: i32,
+        kbps: i32,
+        gpu: i32,
+    ) -> i32;
     fn rd444_encode(
         codec: *mut c_void,
         data: *const u8,
+        pitch: i32,
         pts: i64,
         kbps: i32,
         packet: *mut *const u8,
@@ -50,6 +59,14 @@ pub(crate) struct NvEncoder {
     inner: Handle,
     config: Config,
     kbps: u32,
+    conversion: Conversion,
+}
+
+#[derive(PartialEq)]
+enum Conversion {
+    Untried,
+    Cuda,
+    Cpu,
 }
 
 impl NvEncoder {
@@ -61,6 +78,16 @@ impl NvEncoder {
             bail!("invalid HEVC 4:4:4 dimensions or rate");
         }
         let kbps = config.kbps(config.quality);
+        let inner = Self::start(&config, kbps, false)?;
+        Ok(Self {
+            inner,
+            config,
+            kbps,
+            conversion: Conversion::Untried,
+        })
+    }
+
+    fn start(config: &Config, kbps: u32, gpu: bool) -> ResultType<Handle> {
         let mut inner = Handle(ptr::null_mut());
         let rc = unsafe {
             rd444_encoder(
@@ -70,34 +97,69 @@ impl NvEncoder {
                 config.fps as _,
                 config.keyframe_interval.unwrap_or(i32::MAX as _) as _,
                 kbps as _,
+                gpu as _,
             )
         };
         if rc < 0 {
             bail!("opening NVENC HEVC 4:4:4 failed ({rc})");
         }
-        Ok(Self {
-            inner,
-            config,
-            kbps,
-        })
+        Ok(inner)
     }
 
-    fn encode(&mut self, data: &[u8], pts: i64) -> ResultType<EncodedVideoFrame> {
-        if data.len() < self.config.width * self.config.height * 3 {
-            bail!("short I444 input");
+    fn use_cpu(&mut self) -> ResultType<()> {
+        if self.conversion == Conversion::Cuda {
+            self.inner = Self::start(&self.config, self.kbps, false)?;
+            self.conversion = Conversion::Cpu;
         }
+        Ok(())
+    }
+
+    fn encode(&mut self, input: EncodeInput, pts: i64) -> ResultType<EncodedVideoFrame> {
+        let (pixels, pitch) = match input {
+            EncodeInput::YUV(data) => {
+                if data.len() < self.config.width * self.config.height * 3 {
+                    bail!("short I444 input");
+                }
+                self.use_cpu()?;
+                (data.as_ptr(), 0)
+            }
+            EncodeInput::Bgra { data, pitch } => {
+                if pitch < self.config.width * 4
+                    || pitch > i32::MAX as usize
+                    || data.len() / pitch < self.config.height
+                {
+                    bail!("invalid HEVC BGRA input");
+                }
+                // Only WGC supplies BGRA. Retain a working CPU encoder until CUDA opens.
+                if self.conversion == Conversion::Untried {
+                    match Self::start(&self.config, self.kbps, true) {
+                        Ok(inner) => {
+                            self.inner = inner;
+                            self.conversion = Conversion::Cuda;
+                            log::info!("HEVC444 conversion: CUDA");
+                        }
+                        Err(err) => {
+                            self.conversion = Conversion::Cpu;
+                            log::warn!("HEVC444 conversion: CPU, CUDA unavailable: {err}");
+                        }
+                    }
+                }
+                (data.as_ptr(), pitch as i32)
+            }
+            EncodeInput::Repeat => (ptr::null(), 0),
+            EncodeInput::Texture(_) => bail!("unexpected HEVC444 texture"),
+        };
         let mut packet = ptr::null();
         let mut key = 0;
-        let size = unsafe {
-            rd444_encode(
-                self.inner.0,
-                data.as_ptr(),
-                pts,
-                self.kbps as _,
-                &mut packet,
-                &mut key,
-            )
+        let submit = |handle: &Handle, kbps: u32, packet: &mut *const u8, key: &mut i32| unsafe {
+            rd444_encode(handle.0, pixels, pitch, pts, kbps as _, packet, key)
         };
+        let mut size = submit(&self.inner, self.kbps, &mut packet, &mut key);
+        if size <= 0 && self.conversion == Conversion::Cuda && pitch > 0 {
+            self.use_cpu()?;
+            log::warn!("HEVC444 conversion: CPU, CUDA frame failed ({size})");
+            size = submit(&self.inner, self.kbps, &mut packet, &mut key);
+        }
         if size <= 0 || packet.is_null() {
             bail!("NVENC HEVC 4:4:4 returned {size}");
         }
@@ -125,7 +187,7 @@ impl EncoderApi for NvEncoder {
     fn encode_to_message(&mut self, input: EncodeInput, ms: i64) -> ResultType<VideoFrame> {
         let mut msg = VideoFrame::new();
         msg.set_h265s(EncodedVideoFrames {
-            frames: vec![self.encode(input.yuv()?, ms)?],
+            frames: vec![self.encode(input, ms)?],
             ..Default::default()
         });
         msg.chroma = Chroma::I444.into();
@@ -252,7 +314,7 @@ pub(crate) fn capabilities() -> (bool, bool) {
             quality: 1.,
             keyframe_interval: None,
         })
-        .and_then(|mut enc| enc.encode(&vec![128; 256 * 256 * 3], 0));
+        .and_then(|mut enc| enc.encode(EncodeInput::YUV(&vec![128; 256 * 256 * 3]), 0));
         let packet = match encoded {
             Ok(frame) if frame.key => frame,
             Ok(_) => return (false, false),
