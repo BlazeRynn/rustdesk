@@ -4,21 +4,66 @@ use scrap::{Capturer, Display, Frame, PixelBuffer, TraitCapturer};
 use std::{
     ffi::c_void,
     io::{self, ErrorKind},
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     ptr::NonNull,
-    sync::{Arc, Condvar, Mutex, MutexGuard},
+    sync::{Arc, Condvar, Mutex, MutexGuard, Weak},
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
+};
+use winapi::um::{
+    synchapi::{CreateWaitableTimerExW, SetWaitableTimer, WaitForSingleObject},
+    winnt::TIMER_ALL_ACCESS,
 };
 
 mod session;
 pub(crate) use session::run_helper;
+
+#[derive(Default)]
+pub(super) struct Cadence {
+    // Switching to DXGI drops the stream. Never replay its last image after that.
+    stream: Weak<Latest>,
+    timer: Option<OwnedHandle>,
+}
+
+impl Cadence {
+    pub(super) fn active(&self) -> bool {
+        self.stream.strong_count() != 0
+    }
+
+    pub(super) fn wait_until(&self, deadline: Instant) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        if let Some(timer) = &self.timer {
+            let handle = timer.as_raw_handle().cast();
+            let due = -((remaining.as_nanos() / 100).max(1) as i64);
+            unsafe {
+                if SetWaitableTimer(
+                    handle,
+                    (&due as *const i64).cast(),
+                    0,
+                    None,
+                    std::ptr::null_mut(),
+                    0,
+                ) != 0
+                    && WaitForSingleObject(handle, remaining.as_millis() as u32 + 10) == 0
+                {
+                    return;
+                }
+            }
+            log::trace!("WGC timer unavailable, using standard sleep");
+        }
+        thread::sleep(deadline.saturating_duration_since(Instant::now()));
+    }
+}
 
 pub(super) fn install(
     info: &mut CapturerInfo,
     source: VideoSource,
     portable: bool,
     cfg: &EncoderCfg,
-) {
+) -> Cadence {
     if !source.is_monitor()
         || portable
         || info.privacy_mode_id != INVALID_PRIVACY_MODE_CONN_ID
@@ -27,7 +72,7 @@ pub(super) fn install(
         || info.is_gdi()
         || crate::platform::windows::desktop_changed()
     {
-        return;
+        return Cadence::default();
     }
     match Monitor::from_info(info).and_then(Stream::start) {
         Ok(stream) => {
@@ -37,9 +82,32 @@ pub(super) fn install(
                 stream.interval,
                 crate::platform::is_root()
             );
+            let active = Arc::downgrade(&stream.latest);
             info.capturer = Box::new(Backend::Wgc(stream));
+            const HIGH_RESOLUTION: u32 = 2;
+            let timer = unsafe {
+                CreateWaitableTimerExW(
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    HIGH_RESOLUTION,
+                    TIMER_ALL_ACCESS,
+                )
+            };
+            let timer = if timer.is_null() {
+                log::warn!("WGC timer unavailable: {}", io::Error::last_os_error());
+                None
+            } else {
+                Some(unsafe { OwnedHandle::from_raw_handle(timer.cast()) })
+            };
+            Cadence {
+                stream: active,
+                timer,
+            }
         }
-        Err(err) => log::warn!("WGC unavailable, retaining DXGI: {err}"),
+        Err(err) => {
+            log::warn!("WGC unavailable, retaining DXGI: {err}");
+            Cadence::default()
+        }
     }
 }
 
@@ -186,7 +254,7 @@ impl Latest {
         let (mut slot, _) = self
             .changed
             .wait_timeout_while(self.slot.lock().unwrap(), timeout, |s| {
-                !s.ready && s.error.is_none() && !s.stopped
+                !timeout.is_zero() && !s.ready && s.error.is_none() && !s.stopped
             })
             .unwrap();
         if let Some(err) = slot.error.take() {
@@ -233,6 +301,11 @@ impl Latest {
     ) -> io::Result<()> {
         let mut slot = self.wait(timeout)?;
         slot.ready = false;
+        // The fixed-rate consumer polls once per tick and accepts identical frames.
+        if timeout.is_zero() {
+            std::mem::swap(&mut slot.pixels, current);
+            return Ok(());
+        }
         std::mem::swap(&mut slot.pixels, spare);
         drop(slot);
         // Row padding is not image data. Compare to the last delivered frame,
@@ -392,6 +465,29 @@ mod tests {
         queue.publish(&mut changed, 4);
         queue.receive(&mut current, &mut spare, 1, 2, wait).unwrap();
         assert_eq!(current[6], 3);
+    }
+
+    #[test]
+    fn fixed_poll_accepts_identical_frames_and_keeps_last_image_on_empty_tick() {
+        let queue = Latest::default();
+        let mut current = Vec::new();
+        let mut spare = Vec::new();
+        for _ in 0..2 {
+            queue.publish(&mut vec![7; 8], 4);
+            queue
+                .receive(&mut current, &mut spare, 1, 2, Duration::ZERO)
+                .unwrap();
+        }
+        let error = queue
+            .receive(&mut current, &mut spare, 1, 2, Duration::ZERO)
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::WouldBlock);
+        assert_eq!(current, [7; 8]);
+        queue.publish(&mut vec![7; 8], 4);
+        let error = queue
+            .receive(&mut current, &mut spare, 1, 2, Duration::from_millis(16))
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::WouldBlock);
     }
 
     #[test]

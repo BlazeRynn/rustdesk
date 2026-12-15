@@ -695,7 +695,12 @@ fn run(vs: VideoService) -> ResultType<()> {
     #[cfg(feature = "vram")]
     c.set_output_texture(encoder.input_texture());
     #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc", feature = "hwcodec"))]
-    wgc::install(&mut c, vs.source, last_portable_service_running, &encoder_cfg);
+    let cadence = wgc::install(
+        &mut c,
+        vs.source,
+        last_portable_service_running,
+        &encoder_cfg,
+    );
     #[cfg(target_os = "android")]
     if vs.source.is_monitor() {
         if let Err(e) = check_change_scale(encoder.is_hardware()) {
@@ -836,7 +841,21 @@ fn run(vs: VideoService) -> ResultType<()> {
 
         let time = now - start;
         let ms = (time.as_secs() * 1000 + time.subsec_millis() as u64) as i64;
-        let res = match c.frame(spf) {
+        #[cfg(all(
+            windows,
+            target_arch = "x86_64",
+            target_env = "msvc",
+            feature = "hwcodec"
+        ))]
+        let fixed_wgc = || fixed_fps && cadence.active();
+        #[cfg(not(all(
+            windows,
+            target_arch = "x86_64",
+            target_env = "msvc",
+            feature = "hwcodec"
+        )))]
+        let fixed_wgc = || false;
+        let res = match c.frame(if fixed_wgc() { Duration::ZERO } else { spf }) {
             Ok(frame) => {
                 repeat_encode_counter = 0;
                 if frame.valid() {
@@ -951,28 +970,32 @@ fn run(vs: VideoService) -> ResultType<()> {
                         }
                     }
                 }
-                if !fixed_fps && !encoder.latency_free() && yuv.len() > 0 {
-                    // yun.len() > 0 means the frame is not texture.
-                    if repeat_encode_counter < repeat_encode_max {
+                // A fixed WGC tick without a new image reuses the converted pixels
+                // with a fresh timestamp. Delayed encoders still have a bounded flush.
+                let flush = !fixed_fps
+                    && !encoder.latency_free()
+                    && repeat_encode_counter < repeat_encode_max;
+                if !yuv.is_empty() && (fixed_wgc() || flush) {
+                    if flush {
                         repeat_encode_counter += 1;
-                        let send_conn_ids = handle_one_frame(
-                            display_idx,
-                            &sp,
-                            EncodeInput::YUV(&yuv),
-                            ms,
-                            &mut encoder,
-                            recorder.clone(),
-                            &mut encode_fail_counter,
-                            &mut first_frame,
-                            &mut encoder_warmed_up,
-                            capture_width,
-                            capture_height,
-                        )?
-                        .send_conn_ids;
-                        static_refresh.on_encoded(!send_conn_ids.is_empty());
-                        frame_controller.set_send(now, send_conn_ids);
-                        send_counter += 1;
                     }
+                    let send_conn_ids = handle_one_frame(
+                        display_idx,
+                        &sp,
+                        EncodeInput::YUV(&yuv),
+                        ms,
+                        &mut encoder,
+                        recorder.clone(),
+                        &mut encode_fail_counter,
+                        &mut first_frame,
+                        &mut encoder_warmed_up,
+                        capture_width,
+                        capture_height,
+                    )?
+                    .send_conn_ids;
+                    static_refresh.on_encoded(!send_conn_ids.is_empty());
+                    frame_controller.set_send(now, send_conn_ids);
+                    send_counter += 1;
                 }
                 if !fixed_fps {
                     static_refresh.try_encode(
@@ -1052,6 +1075,19 @@ fn run(vs: VideoService) -> ResultType<()> {
             // A slow capture skips its missed tick; never queue duplicate frames.
             let deadline = next_capture.unwrap_or(now) + spf;
             let finished = Instant::now();
+            #[cfg(all(
+                windows,
+                target_arch = "x86_64",
+                target_env = "msvc",
+                feature = "hwcodec"
+            ))]
+            if fixed_wgc() {
+                let missed =
+                    finished.saturating_duration_since(deadline).as_nanos() / spf.as_nanos();
+                next_capture = Some(deadline + spf * missed as u32);
+                cadence.wait_until(deadline);
+                continue;
+            }
             next_capture = Some(deadline.max(finished));
             if deadline > finished {
                 std::thread::sleep(deadline - finished);
