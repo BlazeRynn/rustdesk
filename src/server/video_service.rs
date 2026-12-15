@@ -759,6 +759,7 @@ fn run(vs: VideoService) -> ResultType<()> {
         check_uac_switch(c.privacy_mode_id, c._capturer_privacy_mode_id)?;
         let fixed_fps = check_qos(
             &mut encoder,
+            &encoder_cfg,
             &mut quality,
             &mut spf,
             client_record,
@@ -1150,11 +1151,12 @@ fn get_encoder_config(
     let negotiated_codec = Encoder::negotiated_codec();
     #[cfg(all(windows, target_arch = "x86_64", feature = "hwcodec"))]
     if negotiated_codec == CodecFormat::H265 && Encoder::use_hevc444() {
+        let qos = VIDEO_QOS.lock().unwrap();
         return EncoderCfg::Hevc444(scrap::codec::Hevc444Config {
             width: c.width,
             height: c.height,
-            fps: VIDEO_QOS.lock().unwrap().highest_fps(),
-            quality,
+            fps: qos.highest_fps(),
+            quality: hevc444_quality(quality, qos.latest_quality()),
             keyframe_interval,
         });
     }
@@ -1524,8 +1526,19 @@ pub fn make_display_changed_msg(
     Some(msg_out)
 }
 
+#[cfg(any(all(windows, target_arch = "x86_64", feature = "hwcodec"), test))]
+fn hevc444_quality(ratio: f32, preset: scrap::codec::Quality) -> f32 {
+    // The desktop Maximum quality preset sends 500%, represented as 10.0.
+    // Scale the adaptive ratio too, so congestion can still reduce the bitrate.
+    match preset {
+        scrap::codec::Quality::Custom(value) if value == 10.0 => ratio * 2.0,
+        _ => ratio,
+    }
+}
+
 fn check_qos(
     encoder: &mut Encoder,
+    _cfg: &EncoderCfg,
     ratio: &mut f32,
     spf: &mut Duration,
     client_record: bool,
@@ -1535,8 +1548,15 @@ fn check_qos(
 ) -> ResultType<bool> {
     let mut video_qos = VIDEO_QOS.lock().unwrap();
     *spf = video_qos.spf();
-    if *ratio != video_qos.ratio() {
-        *ratio = video_qos.ratio();
+    let target = video_qos.ratio();
+    #[cfg(all(windows, target_arch = "x86_64", feature = "hwcodec"))]
+    let target = if matches!(_cfg, EncoderCfg::Hevc444(_)) {
+        hevc444_quality(target, video_qos.latest_quality())
+    } else {
+        target
+    };
+    if *ratio != target {
+        *ratio = target;
         if encoder.support_changing_quality() {
             allow_err!(encoder.set_quality(*ratio));
             video_qos.store_bitrate(encoder.bitrate());
@@ -1636,7 +1656,18 @@ fn handle_screenshot(screenshot: Screenshot, msg: String, w: usize, h: usize, da
 
 #[cfg(test)]
 mod tests {
-    use super::refresh_allowed;
+    use super::{hevc444_quality, refresh_allowed};
+
+    #[test]
+    fn only_maximum_hevc444_doubles_the_adaptive_bitrate() {
+        use scrap::codec::{base_bitrate, Quality};
+        let kbps = |target, ratio| {
+            base_bitrate(1920, 1080) as f32 * hevc444_quality(ratio, Quality::Custom(target)) * 2.0
+        };
+        assert_eq!(kbps(10.0, 10.0), 82920.0);
+        assert_eq!(kbps(10.0, 4.0), 33168.0);
+        assert_eq!(kbps(4.0, 4.0), 16584.0);
+    }
 
     #[test]
     fn refresh_waits_for_hw_encoder_warmup() {
